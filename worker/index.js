@@ -1,3 +1,9 @@
+import {
+  CROP_ID_PATTERN, CROP_SYNC_SCRIPT_VERSION, CropSyncGate, isPublishedCropId, readCropCatalog, readCropImage
+} from './crop-sync.js';
+
+export { CropSyncGate };
+
 const SEED_IDS = [
   'carrot',
   'tomato',
@@ -174,6 +180,25 @@ export default {
 
     if (url.pathname === '/api/price-submissions' && request.method === 'POST') {
       return submitPrices(request, env);
+    }
+
+    if (url.pathname === '/api/crop-catalog' && request.method === 'GET') {
+      return withPublicCache(request, async () => jsonResponse({
+        ok: true, catalog: await readCropCatalog(env)
+      }, 200, { 'cache-control': 'public, max-age=0, s-maxage=20' }));
+    }
+
+    const cropImage = url.pathname.match(/^\/api\/crop-image\/([a-f0-9]{64})\/([a-z0-9_-]{1,64})\.png$/);
+    if (cropImage && request.method === 'GET') {
+      return withPublicCache(request, () => readCropImage(env, cropImage[1], cropImage[2]));
+    }
+
+    if (url.pathname === '/api/crop-sync' && (request.method === 'GET' || request.method === 'POST')) {
+      return cropSyncRequest(request, env);
+    }
+
+    if (url.pathname === '/api/admin/crop-sync' && request.method === 'POST') {
+      return cropSyncRequest(request, env, true);
     }
 
     if (url.pathname.startsWith('/api/')) {
@@ -853,6 +878,82 @@ function timingSafeStringEqual(left, right) {
   return difference === 0;
 }
 
+async function cropSyncRequest(request, env, start = false) {
+  const unavailable = () => jsonResponse({ ok: false, error: 'crop_sync_unavailable' }, 503, { 'cache-control': 'no-store' });
+  const namespace = env.CROP_SYNC_GATE;
+  if (!namespace || !env.PRICE_DB) return unavailable();
+  try {
+    const stub = namespace.get(namespace.idFromName('global'));
+    if (request.method === 'GET') return await stub.fetch(new Request('https://crop-sync/status'));
+    if (start) {
+      const auth = await verifyAdminMutation(request, env);
+      if (!auth.ok) return auth.response;
+    } else if (!hasSameOrigin(request)) {
+      return jsonResponse({ ok: false, error: 'crop_sync_origin_invalid' }, 403);
+    }
+    const site = await loadSiteConfig(env);
+    if (!site.siteEnabled || !site.priceCaptureEnabled || !site.cloudUploadEnabled) {
+      return jsonResponse({ ok: false, error: 'crop_sync_disabled' }, 403);
+    }
+    let body;
+    try {
+      const limit = start ? 2048 : 1_750_000;
+      const length = Number(request.headers.get('content-length')) || 0;
+      if (length > limit) return jsonResponse({ ok: false, error: 'catalog_too_large' }, 413);
+      const reader = request.body.getReader();
+      const decoder = new TextDecoder();
+      let content = '';
+      let bytes = 0;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > limit) {
+          await reader.cancel().catch(() => {});
+          return jsonResponse({ ok: false, error: 'catalog_too_large' }, 413);
+        }
+        content += decoder.decode(value, { stream: true });
+      }
+      content += decoder.decode();
+      body = JSON.parse(content);
+      if (!body || Array.isArray(body) || typeof body !== 'object') throw new Error('invalid body');
+    } catch (_) {
+      return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+    }
+    const action = start ? 'start' : body.action;
+    if (!start && !['claim', 'progress', 'finish', 'fail'].includes(action)) {
+      return jsonResponse({ ok: false, error: 'invalid_action' }, 400);
+    }
+    if (!start && compareUserscriptVersions(body.scriptVersion, CROP_SYNC_SCRIPT_VERSION) < 0) {
+      return jsonResponse({ ok: false, error: 'script_update_required', requiredScriptVersion: CROP_SYNC_SCRIPT_VERSION }, 400);
+    }
+    const response = await stub.fetch(new Request(`https://crop-sync/${action}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }));
+    if (action !== 'finish' || !response.ok) return response;
+    const { priceSubmission, ...data } = await response.json();
+    if (priceSubmission) {
+      await publishAcceptedSnapshot(env, {
+        ...priceSubmission, prices: priceSubmission.prices.shop,
+        matchedCount: priceSubmission.matched, totalCount: priceSubmission.totalSeeds
+      }, priceSubmission.submissionId, priceSubmission.defaultUpdatedAt);
+    }
+    const cache = publicCacheStorage();
+    if (cache) {
+      await Promise.allSettled([
+        cache.delete(publicCacheKey(new Request(new URL('/api/crop-catalog', request.url)))),
+        priceSubmission && purgePriceResponseCaches(request, Object.keys(priceSubmission.prices.shop))
+      ]);
+    }
+    return jsonResponse(data, 200, { 'cache-control': 'no-store' });
+  } catch (error) {
+    console.error('crop_sync_failed', { message: String(error?.message || error).slice(0, 150) });
+    return unavailable();
+  }
+}
+
 async function postPriceSyncGate(request, env) {
   const siteConfig = await loadSiteConfig(env);
   if (!siteConfig.siteEnabled || !siteConfig.priceCaptureEnabled) {
@@ -889,11 +990,19 @@ async function postPriceSyncGate(request, env) {
     }
     : { leaseId: String(body && body.leaseId || '') };
   try {
-    return await stub.fetch(new Request(`https://price-sync-gate${path}`, {
+    const catalog = action === 'acquire' && await readCropCatalog(env);
+    if (catalog && compareUserscriptVersions(body.scriptVersion, CROP_SYNC_SCRIPT_VERSION) < 0) {
+      return jsonResponse({ ok: false, error: 'script_update_required', requiredScriptVersion: CROP_SYNC_SCRIPT_VERSION }, 400, { 'cache-control': 'no-store' });
+    }
+    const response = await stub.fetch(new Request(`https://price-sync-gate${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload)
     }));
+    if (!catalog || !response.ok) return response;
+    const data = await response.json();
+    if (data.granted) data.seedIds = catalog.crops.map(crop => crop.id);
+    return jsonResponse(data, 200, { 'cache-control': 'no-store' });
   } catch (error) {
     console.error('price_sync_gate_failed', {
       action,
@@ -1159,12 +1268,14 @@ async function getPriceHistory(request, env) {
 
 async function getPriceSeries(request, env) {
   const url = new URL(request.url);
-  const seedId = normalizePriceSeriesSeed(url.searchParams.get('seedId'));
+  const seedId = String(url.searchParams.get('seedId') || '').trim();
   const windowValue = normalizePriceSeriesWindow(url.searchParams.get('window'));
-  if (!seedId) return jsonResponse({ ok: false, error: 'invalid_seed_id' }, 400, { 'cache-control': 'no-store' });
+  const invalidSeed = () => jsonResponse({ ok: false, error: 'invalid_seed_id' }, 400, { 'cache-control': 'no-store' });
+  if (!CROP_ID_PATTERN.test(seedId)) return invalidSeed();
   if (!windowValue) return jsonResponse({ ok: false, error: 'invalid_window' }, 400, { 'cache-control': 'no-store' });
 
   return withPublicCache(request, async () => {
+    if (!SEED_IDS.includes(seedId) && !await isPublishedCropId(env, seedId)) return invalidSeed();
     assertDatabase(env);
     const threshold = normalizeChangeThreshold(url.searchParams.get('threshold'));
     const rows = await queryPriceSeriesRows(env, seedId, windowValue);
@@ -1199,13 +1310,16 @@ async function submitPrices(request, env) {
   }
 
   const now = Date.now();
-  const normalized = normalizeSubmission(body, now);
+  const incomingVersion = (body?.snapshot || body)?.scriptVersion;
+  const catalog = userscriptVersionSupported(incomingVersion) && await readCropCatalog(env);
+  const requiredVersion = catalog ? CROP_SYNC_SCRIPT_VERSION : REQUIRED_USERSCRIPT_VERSION;
+  const normalized = normalizeSubmission(body, now, catalog ? catalog.crops.map(crop => crop.id) : SEED_IDS, requiredVersion);
   if (!normalized.ok) {
     if (normalized.reason !== 'script_update_required') {
       await releasePriceSyncLease(env, body && body.snapshot && body.snapshot.syncLeaseId);
     }
     const responseBody = { ok: false, status: 'rejected', reason: normalized.reason };
-    if (normalized.reason === 'script_update_required') responseBody.requiredScriptVersion = REQUIRED_USERSCRIPT_VERSION;
+    if (normalized.reason === 'script_update_required') responseBody.requiredScriptVersion = requiredVersion;
     return jsonResponse(responseBody, 400);
   }
 
@@ -1219,7 +1333,7 @@ async function submitPrices(request, env) {
     const currentCapturedAt = current ? Number(current.captured_at) : 0;
     const currentSignature = current ? String(current.price_signature || '') : '';
     const samePrices = currentSignature && currentSignature === normalized.priceSignature;
-    const rejectionReason = current && normalized.capturedAt <= currentCapturedAt
+    const rejectionReason = current && (normalized.capturedAt <= currentCapturedAt || normalized.sourceUpdatedAt < Number(current.source_updated_at))
       ? 'stale_or_existing_data'
       : current && samePrices && normalized.capturedAt < currentCapturedAt + REFRESH_INTERVAL_MS
         ? 'same_refresh_interval'
@@ -1265,9 +1379,13 @@ async function submitPrices(request, env) {
       return jsonResponse({ ok: true, status: 'rejected', reason: rejectionReason, submissionId });
     }
 
-    await acceptSubmission(env, normalized, submissionId, now);
+    const accepted = await acceptSubmission(env, normalized, submissionId, now);
+    if (!accepted) {
+      leaseSettled = await completePriceSyncLease(env, normalized, normalized.capturedAt);
+      return jsonResponse({ ok: true, status: 'rejected', reason: 'stale_or_existing_data', submissionId });
+    }
     await publishAcceptedSnapshot(env, normalized, submissionId, now);
-    await purgePriceResponseCaches(request);
+    await purgePriceResponseCaches(request, Object.keys(normalized.prices));
     leaseSettled = await completePriceSyncLease(env, normalized, normalized.capturedAt);
 
     return jsonResponse({
@@ -1284,12 +1402,12 @@ async function submitPrices(request, env) {
   }
 }
 
-export function normalizeSubmission(body, now) {
+export function normalizeSubmission(body, now, seedIds = SEED_IDS, requiredVersion = REQUIRED_USERSCRIPT_VERSION) {
   const snapshot = body && body.snapshot ? body.snapshot : body;
   if (!snapshot || typeof snapshot !== 'object') return { ok: false, reason: 'missing_snapshot' };
 
   const scriptVersion = String(snapshot.scriptVersion == null ? '' : snapshot.scriptVersion).trim();
-  if (!userscriptVersionSupported(scriptVersion)) return { ok: false, reason: 'script_update_required' };
+  if (compareUserscriptVersions(scriptVersion, requiredVersion) < 0) return { ok: false, reason: 'script_update_required' };
   const syncLeaseId = String(snapshot.syncLeaseId == null ? '' : snapshot.syncLeaseId).trim();
   if (!/^[a-f0-9-]{36}$/i.test(syncLeaseId)) return { ok: false, reason: 'invalid_sync_lease' };
 
@@ -1301,7 +1419,8 @@ export function normalizeSubmission(body, now) {
   if (!priceSource || typeof priceSource !== 'object') return { ok: false, reason: 'missing_prices' };
 
   const prices = {};
-  for (const id of SEED_IDS) {
+  for (const id of seedIds) {
+    if (priceSource[id] == null || priceSource[id] === '') continue;
     const value = Number(priceSource[id]);
     if (!Number.isFinite(value)) continue;
     if (value < 0 || value > MAX_PRICE_USD) return { ok: false, reason: 'price_out_of_range' };
@@ -1309,15 +1428,17 @@ export function normalizeSubmission(body, now) {
   }
 
   const matchedCount = Object.keys(prices).length;
-  if (matchedCount < MIN_MATCHED_PRICES) return { ok: false, reason: 'too_few_prices' };
+  if (!matchedCount || matchedCount < Math.min(MIN_MATCHED_PRICES, seedIds.length)) {
+    return { ok: false, reason: 'too_few_prices' };
+  }
 
   const priceSignature = Object.keys(prices)
     .sort()
     .map((id) => `${id}:${prices[id].toFixed(5)}`)
     .join('|');
 
-  const priceChangeRates = normalizePriceChangeRates(snapshot.priceChangeRates || snapshot.changeRates || snapshot.priceRates || {});
-  const priceTrends = normalizePriceTrends(snapshot.priceTrends || snapshot.trends || {});
+  const priceChangeRates = normalizePriceChangeRates(snapshot.priceChangeRates || snapshot.changeRates || snapshot.priceRates || {}, seedIds);
+  const priceTrends = normalizePriceTrends(snapshot.priceTrends || snapshot.trends || {}, seedIds);
 
   return {
     ok: true,
@@ -1328,7 +1449,7 @@ export function normalizeSubmission(body, now) {
     capturedBucket: Math.floor(capturedAt / REFRESH_INTERVAL_MS),
     source: String(snapshot.source || 'dashboard-upload').slice(0, 64),
     matchedCount,
-    totalCount: SEED_IDS.length,
+    totalCount: seedIds.length,
     prices,
     pricesJson: JSON.stringify(prices),
     priceChangeRates,
@@ -1339,20 +1460,20 @@ export function normalizeSubmission(body, now) {
   };
 }
 
-function normalizePriceChangeRates(input) {
+function normalizePriceChangeRates(input, seedIds) {
   const source = input && input.shop && typeof input.shop === 'object' ? input.shop : input;
   const out = {};
-  for (const id of SEED_IDS) {
+  for (const id of seedIds) {
     const value = Number(source && source[id]);
     if (Number.isFinite(value)) out[id] = Number(value.toFixed(6));
   }
   return out;
 }
 
-function normalizePriceTrends(input) {
+function normalizePriceTrends(input, seedIds) {
   const source = input && input.shop && typeof input.shop === 'object' ? input.shop : input;
   const out = {};
-  for (const id of SEED_IDS) {
+  for (const id of seedIds) {
     const item = source && source[id];
     if (!item || typeof item !== 'object') continue;
     const hourly = normalizeTrendSeries(item.hourly || item.hour || []);
@@ -1395,8 +1516,7 @@ function hasCompleteHourlyAnchor(hourly, lastRefreshedAt) {
 }
 
 export function trendMapNeedsHydration(existingTrends, currentPrices) {
-  for (const id of SEED_IDS) {
-    if (!Object.prototype.hasOwnProperty.call(currentPrices || {}, id)) continue;
+  for (const id of Object.keys(currentPrices || {})) {
     const trend = existingTrends && existingTrends[id];
     if (
       !trend
@@ -1446,7 +1566,7 @@ function copyPriceTrend(trend) {
 
 export function mergePriceTrendMaps(fallbackTrends, existingTrends) {
   const merged = {};
-  for (const id of SEED_IDS) {
+  for (const id of new Set([...Object.keys(fallbackTrends || {}), ...Object.keys(existingTrends || {})])) {
     const fallback = fallbackTrends && fallbackTrends[id];
     const existing = existingTrends && existingTrends[id];
     if ((!fallback || typeof fallback !== 'object') && (!existing || typeof existing !== 'object')) continue;
@@ -1502,14 +1622,20 @@ export function mergePriceTrendMaps(fallbackTrends, existingTrends) {
 }
 
 async function acceptSubmission(env, normalized, submissionId, now) {
-  await env.PRICE_DB.batch([
+  const results = await env.PRICE_DB.batch([
     env.PRICE_DB.prepare(`
       UPDATE price_submissions
       SET accepted = 1, accepted_at = ?
-      WHERE id = ?
+      WHERE id = ? AND NOT EXISTS (
+        SELECT 1 FROM default_prices WHERE id = 1 AND (
+          captured_at >= ? OR source_updated_at > ?
+        )
+      )
     `).bind(
       now,
-      submissionId
+      submissionId,
+      normalized.capturedAt,
+      normalized.sourceUpdatedAt
     ),
     env.PRICE_DB.prepare(`
       INSERT INTO default_prices (
@@ -1522,8 +1648,11 @@ async function acceptSubmission(env, normalized, submissionId, now) {
         price_signature,
         prices_json,
         price_change_rates_json,
-        price_trends_json
-      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        price_trends_json,
+        source_updated_at
+      )
+      SELECT 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      FROM price_submissions WHERE id = ? AND accepted = 1
       ON CONFLICT(id) DO UPDATE SET
         updated_at = excluded.updated_at,
         captured_at = excluded.captured_at,
@@ -1533,7 +1662,8 @@ async function acceptSubmission(env, normalized, submissionId, now) {
         price_signature = excluded.price_signature,
         prices_json = excluded.prices_json,
         price_change_rates_json = excluded.price_change_rates_json,
-        price_trends_json = excluded.price_trends_json
+        price_trends_json = excluded.price_trends_json,
+        source_updated_at = excluded.source_updated_at
     `).bind(
       now,
       normalized.capturedAt,
@@ -1543,9 +1673,12 @@ async function acceptSubmission(env, normalized, submissionId, now) {
       normalized.priceSignature,
       normalized.pricesJson,
       normalized.priceChangeRatesJson,
-      normalized.priceTrendsJson
+      normalized.priceTrendsJson,
+      normalized.sourceUpdatedAt,
+      submissionId
     )
   ]);
+  return results?.[0]?.meta?.changes !== 0;
 }
 
 async function hashSubmitter(request) {
@@ -1589,6 +1722,7 @@ function snapshotFromDefaultRow(row) {
   };
   const historySnapshotCount = normalizeHistorySnapshotCount(row && (row.history_snapshot_count ?? row.historySnapshotCount));
   if (historySnapshotCount !== null) snapshot.historySnapshotCount = historySnapshotCount;
+  if (Number(row.source_updated_at) > 0) snapshot.sourceUpdatedAt = Number(row.source_updated_at);
   if (Object.keys(priceChangeRates).length) snapshot.priceChangeRates = { shop: priceChangeRates };
   if (Object.keys(priceTrends).length) snapshot.priceTrends = { shop: priceTrends };
   return snapshot;
@@ -1596,13 +1730,22 @@ function snapshotFromDefaultRow(row) {
 
 async function loadLatestSnapshot(env) {
   const published = await readPublishedSnapshot(env);
-  if (published) {
+  let row = null;
+  if (published && env.CROP_SYNC_GATE && env.PRICE_DB) {
+    try {
+      row = await env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1 AND captured_at > ?')
+        .bind(published.capturedAt).first();
+    } catch (_) {
+      // Keep serving the published price when D1 is temporarily unavailable.
+    }
+  }
+  if (published && !row) {
     await hydratePublishedSnapshotWindows(env, published);
     return published;
   }
 
   assertDatabase(env);
-  const row = await env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1').first();
+  row ||= await env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1').first();
   if (!row) return null;
 
   const snapshot = snapshotFromDefaultRow(row);
@@ -1777,11 +1920,6 @@ function normalizeTrendWindow(value) {
   return Object.prototype.hasOwnProperty.call(PRICE_TREND_WINDOWS, normalized) ? normalized : '';
 }
 
-function normalizePriceSeriesSeed(value) {
-  const normalized = String(value || '').trim();
-  return SEED_IDS.includes(normalized) ? normalized : '';
-}
-
 function normalizePriceSeriesWindow(value) {
   const normalized = String(value || '').trim().toLowerCase();
   if (normalized === '1d') return '24h';
@@ -1906,7 +2044,7 @@ export function buildPriceChangeWindows(rows, snapshot) {
   Object.entries(PRICE_TREND_WINDOWS).forEach(([windowValue, windowMs]) => {
     const targetAt = latestAt - windowMs;
     const trends = {};
-    for (const seedId of SEED_IDS) {
+    for (const seedId of Object.keys(currentPrices)) {
       const currentPrice = Number(currentPrices[seedId]);
       if (!Number.isFinite(currentPrice) || currentPrice <= 0) continue;
       let anchor = null;
@@ -1991,17 +2129,19 @@ export async function hydrateSnapshotTrends(env, snapshot, providedRows) {
 function buildTrendMapFromRows(rows, currentPrices, fallbackCapturedAt) {
   const sortedRows = rows.slice().sort((a, b) => Number(a.captured_at) - Number(b.captured_at));
   const buckets = {};
+  const ids = new Set(Object.keys(currentPrices || {}));
   for (const row of sortedRows) {
     const capturedAt = Number(row.captured_at);
     if (!Number.isFinite(capturedAt) || capturedAt <= 0) continue;
     const prices = safeJsonObject(row.prices_json);
+    Object.keys(prices).forEach(id => ids.add(id));
     addTrendBucketPoints(buckets, prices, capturedAt, 'hourly', REFRESH_INTERVAL_MS);
     addTrendBucketPoints(buckets, prices, capturedAt, 'daily', 24 * REFRESH_INTERVAL_MS);
   }
 
   const refreshedAt = new Date(Number(fallbackCapturedAt) || Date.now()).toISOString();
   const out = {};
-  for (const id of SEED_IDS) {
+  for (const id of ids) {
     const current = Number(currentPrices && currentPrices[id]);
     const hourly = bucketMapToSeries(buckets[`${id}:hourly`]);
     const daily = bucketMapToSeries(buckets[`${id}:daily`]);
@@ -2015,8 +2155,9 @@ function buildTrendMapFromRows(rows, currentPrices, fallbackCapturedAt) {
 
 function addTrendBucketPoints(buckets, prices, capturedAt, seriesKey, bucketMs) {
   const bucketStartedAt = new Date(Math.floor(capturedAt / bucketMs) * bucketMs).toISOString();
-  for (const id of SEED_IDS) {
-    const price = Number(prices && prices[id]);
+  for (const [id, value] of Object.entries(prices || {})) {
+    if (value == null) continue;
+    const price = Number(value);
     if (!Number.isFinite(price) || price < 0) continue;
     const key = `${id}:${seriesKey}`;
     const series = buckets[key] || (buckets[key] = new Map());
@@ -2045,9 +2186,9 @@ function normalizeChangeThreshold(value) {
 }
 
 function buildPriceChangeHistory(rows, threshold) {
-  const previousBySeed = {};
-  const eventsBySeed = {};
-  const seriesBySeed = {};
+  const previousBySeed = Object.create(null);
+  const eventsBySeed = Object.create(null);
+  const seriesBySeed = Object.create(null);
   let totalSnapshots = 0;
   for (const row of rows) {
     const capturedAt = Number(row.captured_at);
@@ -2055,8 +2196,9 @@ function buildPriceChangeHistory(rows, threshold) {
     const prices = safeJsonObject(row.prices_json);
     if (!Object.keys(prices).length) continue;
     totalSnapshots += 1;
-    for (const seedId of SEED_IDS) {
-      const currentPrice = Number(prices[seedId]);
+    for (const [seedId, value] of Object.entries(prices)) {
+      if (value == null) continue;
+      const currentPrice = Number(value);
       if (!Number.isFinite(currentPrice) || currentPrice < 0) continue;
       const points = seriesBySeed[seedId] || (seriesBySeed[seedId] = []);
       points.push({
@@ -2088,12 +2230,13 @@ function buildPriceChangeHistory(rows, threshold) {
   }
 
   let eventCount = 0;
-  const groups = SEED_IDS.map((seedId) => {
+  const ids = [...new Set([...SEED_IDS, ...Object.keys(seriesBySeed)])];
+  const groups = ids.map((seedId) => {
     const events = (eventsBySeed[seedId] || []).slice().sort((a, b) => b.capturedAt - a.capturedAt);
     eventCount += events.length;
     return { seedId, events };
   }).filter((group) => group.events.length);
-  const series = SEED_IDS.map((seedId) => ({
+  const series = ids.map((seedId) => ({
     seedId,
     points: (seriesBySeed[seedId] || []).slice().sort((a, b) => a.capturedAt - b.capturedAt)
   })).filter((item) => item.points.length);
@@ -2153,7 +2296,7 @@ async function withPublicCache(request, loader) {
   return response;
 }
 
-async function purgePriceResponseCaches(request) {
+async function purgePriceResponseCaches(request, seedIds = []) {
   const cache = publicCacheStorage();
   if (!cache) return;
   const origin = new URL(request.url).origin;
@@ -2163,7 +2306,7 @@ async function purgePriceResponseCaches(request) {
     ...PRICE_TREND_WINDOW_VALUES.map((windowValue) => publicCacheKey(
       new Request(`${origin}/api/price-trends?window=${windowValue}`, { method: 'GET' })
     )),
-    ...SEED_IDS.flatMap((seedId) => PRICE_SERIES_WINDOW_VALUES.map((windowValue) => (
+    ...[...new Set([...SEED_IDS, ...seedIds])].flatMap((seedId) => PRICE_SERIES_WINDOW_VALUES.map((windowValue) => (
       new Request(`${origin}/api/price-series?seedId=${encodeURIComponent(seedId)}&window=${encodeURIComponent(windowValue)}`, { method: 'GET' })
     )))
   ];

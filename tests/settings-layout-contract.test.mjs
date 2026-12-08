@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createContext, runInContext } from 'node:vm';
 
-const [app, style] = await Promise.all([
+const [app, style, priceAlertUtils] = await Promise.all([
   readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
-  readFile(new URL('../web/style.css', import.meta.url), 'utf8')
+  readFile(new URL('../web/style.css', import.meta.url), 'utf8'),
+  readFile(new URL('../web/price-alert-utils.js', import.meta.url), 'utf8')
 ]);
 
 const settingsSource = app.match(/function renderSettings\(\)[\s\S]*?(?=\n  function bindEvents)/)?.[0] || '';
@@ -35,10 +37,41 @@ test('sync participation switch persists locally and reports its new state', () 
   assert.match(bindSource, /saveState\(\)/);
 });
 
+test('settings render crop updates exclusively in the authenticated admin panel', () => {
+  const context = createContext({ document: { documentElement: { dataset: {} } } });
+  context.window = context;
+  runInContext(priceAlertUtils, context);
+  const setup = app.slice(0, app.indexOf('  init().catch('));
+  runInContext(setup + 'window.settingsTest = { state, renderSettings }; })();', context);
+  const { state, renderSettings } = context.settingsTest;
+  state.config.allowSyncNode = true;
+  const visitor = renderSettings();
+  assert.match(visitor, /data-settings-group="sync"[\s\S]*?id="allowSyncNode"/);
+  assert.doesNotMatch(visitor, /start-crop-sync|cropSyncStatus|cropSyncSummary/);
+
+  state.admin.authenticated = true;
+  state.siteConfig.priceCaptureEnabled = true;
+  state.siteConfig.cloudUploadEnabled = true;
+  state.config.theme = 'dark';
+  const admin = renderSettings();
+  const adminPanel = admin.slice(admin.indexOf('data-settings-group="admin"'));
+  assert.match(adminPanel, /id="cropSyncStatus"/);
+  assert.match(adminPanel, /id="cropSyncSummary"/);
+  assert.match(adminPanel, /data-action="start-crop-sync"\s*>一键更新作物/);
+  assert.doesNotMatch(admin, /安装用户脚本|更新用户脚本/);
+  assert.doesNotMatch(admin.slice(0, -adminPanel.length), /start-crop-sync|cropSyncStatus|cropSyncSummary/);
+  const firstRow = visitor.slice(0, visitor.indexOf('class="settings-status"'));
+  assert.deepEqual([...firstRow.matchAll(/data-settings-group="([^"]+)"/g)].map(match => match[1]), ['appearance', 'privacy']);
+  assert.deepEqual([...admin.matchAll(/data-theme-mode="([^"]+)" aria-pressed="([^"]+)"/g)].map(match => match.slice(1)),
+    [['system', 'false'], ['light', 'false'], ['dark', 'true']]);
+});
+
 test('settings page has a responsive grouped layout', () => {
   assert.match(style, /\.settings-page\s*\{/);
   assert.match(style, /\.settings-group-sync\s*\{/);
   assert.match(style, /\.settings-group-wide\s*\{/);
+  assert.match(style, /\.settings-page\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(style, /\.theme-segment\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(style, /@media \(max-width: 820px\)[\s\S]*\.settings-page/);
 });
 
@@ -102,15 +135,15 @@ test('home sync row tracks local pending uploads and prompts for a missing scrip
   assert.match(app, /pendingUploadSnapshot:\s*null/);
   assert.match(app, /state\.pendingUploadSnapshot\s*=\s*snapshot/);
   assert.match(app, /state\.pendingUploadSnapshot\s*=\s*null/);
-  assert.match(app, /userscriptMissingMessage\(state\.scriptBridgeReady\)/);
-  assert.match(app, /userscriptUpdateMessage\(version = ''\)/);
+  assert.match(app, /userscriptMissingMessage\(state\.scriptBridgeReady, requiredUserscriptVersion\(\)\)/);
+  assert.match(app, /userscriptUpdateMessage\(version = '', minimum = REQUIRED_USERSCRIPT_VERSION\)/);
   assert.match(app, /renderUserscriptLink\(\)/);
 });
 
 test('refresh and upload actions follow card-style busy and pending rules', () => {
   assert.match(requestSource, /setSyncStatus\('busy'/);
   assert.match(requestSource, /state\.scriptMissing\s*=\s*true/);
-  assert.match(requestSource, /userscriptMissingMessage\(state\.scriptBridgeReady\)/);
+  assert.match(requestSource, /userscriptMissingMessage\(state\.scriptBridgeReady, requiredUserscriptVersion\(\)\)/);
   assert.match(requestSource, /sharedCaptureSkippedMessage\(nextAllowedAt\)/);
   assert.doesNotMatch(requestSource, /loadCloudDefaultPrices\(/);
   assert.match(actionSource, /state\.pendingUploadSnapshot/);

@@ -15,7 +15,7 @@ test('dashboard defers cloud history reads until history features are opened', (
   assert.doesNotMatch(initSource, /loadHistoryAlerts\(false\)/);
   assert.match(app, /const historyPromise = loadHistoryAlerts\(false\)/);
   assert.match(app, /cache: force \? 'reload' : 'default'/);
-  assert.match(app, /CLOUD_DEFAULT_ENDPOINT[\s\S]*?cache: 'default'/);
+  assert.match(app, /fetch\(CLOUD_DEFAULT_ENDPOINT, \{[\s\S]*?cache: force \? 'no-cache' : 'default'/);
 });
 
 test('public cloud reads use edge caching and accepted uploads invalidate cached responses', () => {
@@ -25,7 +25,7 @@ test('public cloud reads use edge caching and accepted uploads invalidate cached
   assert.match(workerSource, /cache\.delete\(/);
   assert.match(workerSource, /PUBLIC_DEFAULT_CACHE_CONTROL[\s\S]*s-maxage=600/);
   assert.match(workerSource, /PUBLIC_HISTORY_CACHE_CONTROL[\s\S]*s-maxage=3600/);
-  assert.match(workerSource, /await purgePriceResponseCaches\(request\)/);
+  assert.match(workerSource, /await purgePriceResponseCaches\(request, Object\.keys\(normalized\.prices\)\)/);
 });
 
 function createMemoryCache() {

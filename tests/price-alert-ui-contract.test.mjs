@@ -14,14 +14,14 @@ test('page versions critical assets and loads price-alert utilities before the a
   const criticalAssets = [...html.matchAll(/(?:href|src)="(\.\/(?:style\.css|chart-time-utils\.js|price-alert-utils\.js|app\.js)[^"]*)"/g)]
     .map((match) => match[1]);
   assert.deepEqual(criticalAssets, [
-    './style.css?v=20261208-crop-role-colors',
+    './style.css?v=20261208-admin-settings',
     './chart-time-utils.js?v=20260911-live-cache',
     './price-alert-utils.js?v=20260911-live-cache',
-    './app.js?v=20261208-crop-role-colors'
+    './app.js?v=20261208-admin-settings'
   ]);
 
   const priceAlertIndex = html.indexOf('./price-alert-utils.js?v=20260911-live-cache');
-  const appIndex = html.indexOf('./app.js?v=20261208-crop-role-colors');
+  const appIndex = html.indexOf('./app.js?v=20261208-admin-settings');
   assert.ok(priceAlertIndex < appIndex, 'price-alert-utils.js loads before app.js');
 });
 
@@ -36,7 +36,7 @@ test('application keeps history anomalies fixed while live alerts use shared uti
 });
 
 test('same-capture cloud defaults can repair incomplete local alert trends', () => {
-  const cloudLoadSource = app.match(/async function loadCloudDefaultPrices\(renderAfter\)\s*\{[\s\S]*?(?=\n  function hasShopPrices)/)?.[0] || '';
+  const cloudLoadSource = app.match(/async function loadCloudDefaultPrices\([^)]*\)\s*\{[\s\S]*?(?=\n  function applyCropCatalog)/)?.[0] || '';
 
   assert.match(cloudLoadSource, /const sameCaptureHasImprovedTrends = cloudCapturedAt === \(Number\(state\.lastImportedAt\) \|\| 0\)/);
   assert.match(cloudLoadSource, /PRICE_ALERT\.shouldUseCloudTrendMap\(state\.priceTrends\.shop, cleanCloudTrends, Object\.keys\(prices \|\| \{\}\)\)/);
@@ -163,8 +163,8 @@ test('hidden toggle inputs retain a visible keyboard focus indicator', () => {
   assert.match(style, /\.toggle-control input:focus-visible \+ \.toggle-track\s*\{[^}]*outline:\s*2px solid var\(--blue\);[^}]*outline-offset:\s*2px;/);
 });
 
-test('capture userscript fetches current prices only and leaves trend calculation to the dashboard', () => {
-  assert.match(userscript, /@version\s+0\.6\.2/);
+test('capture userscript leaves price trend calculation to the dashboard', () => {
+  assert.match(userscript, /@version\s+0\.7\.0/);
   assert.doesNotMatch(userscript, /includeTrend|granularity|trendRange/);
   assert.match(userscript, /\/api\/farm\/recycle\/prices/);
 });

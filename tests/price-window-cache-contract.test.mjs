@@ -40,7 +40,7 @@ test('local and cloud snapshots merge valid windows instead of clearing them', (
 
 test('homepage history navigation prefers the cloud snapshot count from the default KV snapshot', () => {
   assert.match(app, /cloudHistoryCount:\s*null,/);
-  assert.match(app, /const cloudHistoryCount = Number\(snapshot && snapshot\.historySnapshotCount\)/);
+  assert.match(app, /const cloudHistoryCount = Number\(published\?\.historySnapshotCount \?\? snapshot\.historySnapshotCount\)/);
   assert.match(app, /const normalizedCloudHistoryCount = Math\.floor\(cloudHistoryCount\)[\s\S]*?state\.cloudHistoryCount = normalizedCloudHistoryCount/);
   assert.match(app, /function historyNavigationCount\(\)\s*\{[\s\S]*?if \(Number\.isFinite\(state\.cloudHistoryCount\)\) return state\.cloudHistoryCount;/);
 });

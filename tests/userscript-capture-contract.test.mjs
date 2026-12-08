@@ -27,7 +27,7 @@ function currentPriceResponse() {
   };
 }
 
-async function runDashboardBridge(fetchImpl) {
+async function runDashboardBridge(fetchImpl, { kind = 'PRICE', request = {}, gmRequest } = {}) {
   const listeners = new Map();
   const messages = [];
   let resolveResponse;
@@ -43,7 +43,7 @@ async function runDashboardBridge(fetchImpl) {
     },
     postMessage(message) {
       messages.push(message);
-      if (message && message.type === 'HYB_FARM_DASHBOARD_PRICE_RESPONSE') resolveResponse(message);
+      if (message && message.type === `HYB_FARM_DASHBOARD_${kind}_RESPONSE`) resolveResponse(message);
     },
     setTimeout,
     clearTimeout
@@ -53,6 +53,7 @@ async function runDashboardBridge(fetchImpl) {
     document: { readyState: 'complete' },
     location: { origin: 'https://hyb.gudong226.com' },
     fetch: fetchImpl,
+    GM_xmlhttpRequest: gmRequest,
     Response,
     Request,
     URL,
@@ -71,9 +72,10 @@ async function runDashboardBridge(fetchImpl) {
     listener({
       origin: 'https://hyb.gudong226.com',
       data: {
-        type: 'HYB_FARM_DASHBOARD_PRICE_REQUEST',
+        type: `HYB_FARM_DASHBOARD_${kind}_REQUEST`,
         requestId: 'request-1',
-        observedCapturedAt: 1789220700000
+        observedCapturedAt: 1789220700000,
+        ...request
       }
     });
   }
@@ -100,8 +102,8 @@ test('one granted refresh captures all 44 current prices and the Worker accepts 
   ]);
   assert.equal(result.response.ok, true);
   const { snapshot } = result.response;
-  assert.equal(result.response.scriptVersion, '0.6.2');
-  assert.equal(snapshot.scriptVersion, '0.6.2');
+  assert.equal(result.response.scriptVersion, '0.7.0');
+  assert.equal(snapshot.scriptVersion, '0.7.0');
   assert.equal(snapshot.syncLeaseId, leaseId);
   assert.equal(snapshot.sourceUpdatedAt, 1789224300000);
   assert.equal(snapshot.matched, 44);
@@ -164,4 +166,62 @@ test('a current-price failure releases the shared lease without making fallback 
   assert.equal(calls[1].url, 'https://cdk.hybgzs.com/api/farm/recycle/prices');
   assert.equal(calls[2].url, 'https://hyb.gudong226.com/api/price-sync-gate');
   assert.equal(result.response.ok, false);
+});
+
+test('a full update reads every catalog page, downloads mature images, and uploads only public fields', { timeout: 5000 }, async () => {
+  const png = await readFile(new URL('../web/assets/crops/bok_choy.png', import.meta.url));
+  const sourceUpdatedAt = Date.now() - 1000;
+  const seedIds = ['bok_choy', 'new_crop'];
+  const stages = [];
+  const sourcePaths = [];
+  let submitted;
+  const { response } = await runDashboardBridge(async (url, options) => {
+    assert.equal(new URL(url).pathname, '/api/crop-sync');
+    const body = JSON.parse(options.body);
+    if (body.action === 'claim') return Response.json({ ok: true, granted: true, leaseId: 'lease' });
+    assert.equal(body.leaseId, 'lease');
+    if (body.action === 'progress') {
+      stages.push(body.phase);
+      return Response.json({ ok: true });
+    }
+    assert.equal(body.action, 'finish');
+    submitted = body;
+    return Response.json({ ok: true, job: { state: 'succeeded' } });
+  }, {
+    kind: 'CROP_SYNC',
+    request: { jobId: 'job', deviceId: 'device' },
+    gmRequest(options) {
+      const url = new URL(options.url);
+      sourcePaths.push(url.pathname + url.search);
+      const page = Number(url.searchParams.get('page'));
+      let response;
+      if (url.pathname === '/api/farm/codex/seeds') {
+        response = {
+          success: true,
+          data: { seeds: [{
+            id: seedIds[page - 1], name: '新作物', image: `/farm/crops/${seedIds[page - 1]}_s1.png`,
+            growthTime: 7200, harvestQuantity: 24, experienceValue: 6, role: 'exp', accountId: 'private'
+          }], pagination: { page, total: 2, totalPages: 2 } }
+        };
+      } else if (url.pathname === '/api/farm/recycle/prices') {
+        response = { data: [{ seedId: 'new_crop', unitPrice: '750000' }], exchangeRecomputedAt: sourceUpdatedAt };
+      } else {
+        assert.equal(options.responseType, 'arraybuffer');
+        response = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+      }
+      queueMicrotask(() => options.onload({ status: 200, response }));
+      return { abort() {} };
+    }
+  });
+  assert.equal(response.job.state, 'succeeded');
+  assert.deepEqual(sourcePaths, [
+    '/api/farm/codex/seeds?page=1', '/api/farm/codex/seeds?page=2', '/api/farm/recycle/prices',
+    '/farm/crops/bok_choy_s4.png', '/farm/crops/new_crop_s4.png'
+  ]);
+  assert.deepEqual(stages, ['catalog', 'catalog', 'prices', 'images', 'images', 'publishing']);
+  assert.deepEqual(submitted.seeds.map(seed => seed.id), seedIds);
+  assert.ok(submitted.seeds.every(seed => !Object.hasOwn(seed, 'accountId')));
+  assert.equal(submitted.images.new_crop, png.toString('base64'));
+  assert.equal(submitted.priceSnapshot.sourceUpdatedAt, sourceUpdatedAt);
+  assert.deepEqual(submitted.priceSnapshot.prices.shop, { new_crop: 1.5 });
 });

@@ -1,6 +1,6 @@
 name = "hyb-farm-dashboard"
 compatibility_date = "2026-05-31"
-main = "./worker/index.js"
+main = "./worker/entry.js"
 
 [assets]
 directory = "./web"
@@ -29,6 +29,10 @@ class_name = "PriceSyncGate"
 name = "ADMIN_AUTH"
 class_name = "AdminAuth"
 
+[[durable_objects.bindings]]
+name = "CROP_SYNC_GATE"
+class_name = "CropSyncGate"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["VisitorCounter"]
@@ -40,3 +44,7 @@ new_sqlite_classes = ["PriceSyncGate"]
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["AdminAuth"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["CropSyncGate"]

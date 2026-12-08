@@ -9,10 +9,10 @@ const [app, userscript, style] = await Promise.all([
 ]);
 
 test('farm userscript publishes a version and Tampermonkey update URLs', () => {
-  assert.match(userscript, /@version\s+0\.6\.2/);
+  assert.match(userscript, /@version\s+0\.7\.0/);
   assert.match(userscript, /@updateURL\s+https:\/\/hyb\.gudong226\.com\/userscripts\/hyb-farm-dashboard-capture\.user\.js/);
   assert.match(userscript, /@downloadURL\s+https:\/\/hyb\.gudong226\.com\/userscripts\/hyb-farm-dashboard-capture\.user\.js/);
-  assert.match(userscript, /const SCRIPT_VERSION\s*=\s*'0\.6\.2'/);
+  assert.match(userscript, /const SCRIPT_VERSION\s*=\s*'0\.7\.0'/);
   assert.match(userscript, /scriptVersion:\s*SCRIPT_VERSION/);
   assert.match(userscript, /type:\s*BRIDGE_READY,\s*scriptVersion:\s*SCRIPT_VERSION/);
   assert.match(userscript, /scriptVersion:\s*SCRIPT_VERSION,[\s\S]*?prices:/);
@@ -30,7 +30,7 @@ test('farm userscript starts normally and the server gate controls capture', () 
 test('farm dashboard compares bridge versions and marks the update link', () => {
   const helperSource = app.match(/function compareVersions\([\s\S]*?(?=\n  function renderUserscriptLink)/)?.[0] || '';
   assert.match(helperSource, /function compareVersions\(left, right\)/);
-  assert.match(helperSource, /function userscriptVersionSupported\(version\)/);
+  assert.match(helperSource, /function userscriptVersionSupported\(version, minimum = REQUIRED_USERSCRIPT_VERSION\)/);
   assert.match(helperSource, /REQUIRED_USERSCRIPT_VERSION/);
 
   const createHelpers = new Function(
@@ -44,6 +44,8 @@ test('farm dashboard compares bridge versions and marks the update link', () => 
   assert.equal(helpers.userscriptVersionSupported('0.6.0'), false);
   assert.equal(helpers.userscriptVersionSupported('0.6.1'), false);
   assert.equal(helpers.userscriptVersionSupported('0.6.2'), true);
+  assert.equal(helpers.userscriptVersionSupported('0.6.2', '0.7.0'), false);
+  assert.equal(helpers.userscriptVersionSupported('0.7.0', '0.7.0'), true);
   assert.equal(helpers.userscriptVersionSupported('0.4.0'), false);
   assert.equal(helpers.userscriptVersionSupported(''), false);
 
@@ -56,15 +58,15 @@ test('farm dashboard compares bridge versions and marks the update link', () => 
 
 test('URL snapshots require a supported userscript version before applying data', () => {
   const importSource = app.match(/async function importSnapshotFromHash\(\)[\s\S]*?(?=\n  async function applySnapshot)/)?.[0] || '';
-  assert.match(importSource, /userscriptVersionSupported\(snapshot\.scriptVersion\)/);
-  assert.ok(importSource.indexOf('userscriptVersionSupported(snapshot.scriptVersion)') < importSource.indexOf('applySnapshot(snapshot)'));
+  assert.match(importSource, /userscriptVersionSupported\(snapshot\.scriptVersion, requiredUserscriptVersion\(\)\)/);
+  assert.ok(importSource.indexOf('userscriptVersionSupported(snapshot.scriptVersion,') < importSource.indexOf('applySnapshot(snapshot)'));
 });
 
 test('farm bridge refuses an outdated response before applying its snapshot', () => {
   const requestSource = app.match(/function requestScriptPrices\(force\)[\s\S]*?(?=\n  function runAutoRefresh)/)?.[0] || '';
   assert.match(requestSource, /markUserscriptVersion\(data\.scriptVersion\)/);
   assert.match(requestSource, /state\.scriptUpdateRequired/);
-  assert.match(requestSource, /userscriptUpdateMessage\(data\.scriptVersion\)/);
+  assert.match(requestSource, /userscriptUpdateMessage\(data\.scriptVersion, requiredUserscriptVersion\(\)\)/);
   assert.match(requestSource, /applySnapshot\(data\.snapshot\)/);
   assert.ok(requestSource.indexOf('state.scriptUpdateRequired') < requestSource.indexOf('applySnapshot(data.snapshot)'));
 });
@@ -72,9 +74,9 @@ test('farm bridge refuses an outdated response before applying its snapshot', ()
 test('dashboard uses distinct messages for missing, outdated, and unresponsive scripts', () => {
   const helperSource = app.match(/function userscriptMissingMessage\([^)]*\)[\s\S]*?(?=\n  function renderUserscriptLink)/)?.[0] || '';
   assert.match(helperSource, /function userscriptMissingMessage\([^)]*\)/);
-  assert.match(helperSource, /未检测到可用的同步脚本，请安装并启用 v\$\{REQUIRED_USERSCRIPT_VERSION\} 后重试/);
+  assert.match(helperSource, /未检测到可用的同步脚本，请安装并启用 v\$\{minimum\} 后重试/);
   assert.match(helperSource, /同步脚本未响应，请刷新 CDK 页面后重试/);
-  assert.match(helperSource, /function userscriptUpdateMessage\(version = ''\)/);
+  assert.match(helperSource, /function userscriptUpdateMessage\(version = '', minimum = REQUIRED_USERSCRIPT_VERSION\)/);
 
   const createHelpers = new Function(
     'REQUIRED_USERSCRIPT_VERSION',
@@ -84,6 +86,7 @@ test('dashboard uses distinct messages for missing, outdated, and unresponsive s
   assert.equal(helpers.userscriptMissingMessage(false), '未检测到可用的同步脚本，请安装并启用 v0.6.2 后重试');
   assert.equal(helpers.userscriptMissingMessage(true), '同步脚本未响应，请刷新 CDK 页面后重试');
   assert.equal(helpers.userscriptUpdateMessage('0.6.1'), '检测到旧版同步脚本 v0.6.1，请更新到 v0.6.2');
+  assert.equal(helpers.userscriptUpdateMessage('0.6.2', '0.7.0'), '检测到旧版同步脚本 v0.6.2，请更新到 v0.7.0');
   assert.equal(helpers.userscriptUpdateMessage(''), '同步脚本需要更新到 v0.6.2');
 });
 
@@ -123,5 +126,5 @@ test('dashboard starts listening for the userscript before asynchronous startup 
   const initSource = app.match(/async function init\(\)[\s\S]*?(?=\n  init\(\))/)?.[0] || '';
   assert.doesNotMatch(listenerSource, /if \(!priceCaptureIsEnabled\(\)/);
   assert.ok(initSource.indexOf('installPriceBridgeListener();') >= 0);
-  assert.ok(initSource.indexOf('installPriceBridgeListener();') < initSource.indexOf('await loadSiteConfig(false);'));
+  assert.match(initSource, /installPriceBridgeListener\(\);[\s\S]*?await Promise\.all\(\[loadSiteConfig\(false\), loadCropCatalog\(\)\]\)/);
 });

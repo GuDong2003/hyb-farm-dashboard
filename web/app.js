@@ -23,6 +23,16 @@
   const BRIDGE_REQUEST = 'HYB_FARM_DASHBOARD_PRICE_REQUEST';
   const BRIDGE_RESPONSE = 'HYB_FARM_DASHBOARD_PRICE_RESPONSE';
   const REQUIRED_USERSCRIPT_VERSION = '0.6.2';
+  const CROP_SYNC_BRIDGE_REQUEST = 'HYB_FARM_DASHBOARD_CROP_SYNC_REQUEST';
+  const CROP_SYNC_BRIDGE_RESPONSE = 'HYB_FARM_DASHBOARD_CROP_SYNC_RESPONSE';
+  const CROP_SYNC_SCRIPT_VERSION = '0.7.0';
+  const CROP_CATALOG_ENDPOINT = '/api/crop-catalog';
+  const CROP_SYNC_ENDPOINT = '/api/crop-sync';
+  const ADMIN_CROP_SYNC_ENDPOINT = '/api/admin/crop-sync';
+  const CROP_CATALOG_STORE_KEY = 'hybFarmDashboard.cropCatalog.v1';
+  const CROP_SYNC_TAB_KEY = 'hybFarmDashboard.cropSyncTab.v1';
+  const CROP_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  const CATALOG_VERSION_PATTERN = /^[a-f0-9]{64}$/;
   const USERSCRIPT_URL = '/userscripts/hyb-farm-dashboard-capture.user.js';
   const CLOUD_DEFAULT_ENDPOINT = '/api/default-prices';
   const PRICE_TREND_ENDPOINT = '/api/price-trends?window=';
@@ -73,7 +83,7 @@
     ['exp', { label: '经', title: '经验型' }]
   ]);
 
-  const SEEDS = [
+  let SEEDS = [
     { id: 'carrot', name: '胡萝卜', price: '477010', growthTime: 3600, harvestQuantity: 18, harvestValue: '129575', experienceValue: 3, isVipOnly: false, sortOrder: 100, role: 'gold' },
     { id: 'tomato', name: '番茄', price: '477010', growthTime: 3600, harvestQuantity: 32, harvestValue: '72886', experienceValue: 2, isVipOnly: false, sortOrder: 101, role: 'gold' },
     { id: 'bok_choy', name: '小白菜', price: '438849', growthTime: 3600, harvestQuantity: 24, harvestValue: '89407', experienceValue: 5, isVipOnly: false, sortOrder: 102, role: 'balanced' },
@@ -120,7 +130,7 @@
     { id: 'weekly_lotus', name: '七日彩莲', price: '180593330', growthTime: 604800, harvestQuantity: 100, harvestValue: '8830174', experienceValue: 40, isVipOnly: true, sortOrder: 116800, role: 'gold' }
   ].map(normalizeSeed);
 
-  const SEED_BY_ID = Object.fromEntries(SEEDS.map((seed) => [seed.id, seed]));
+  const SEED_BY_ID = Object.assign(Object.create(null), Object.fromEntries(SEEDS.map((seed) => [seed.id, seed])));
 
   const state = loadState();
   applyTheme();
@@ -128,6 +138,18 @@
   let appReady = false;
   let priceBridgeRequest = null;
   let priceBridgeListenerInstalled = false;
+  let cropCatalog = null;
+  let cropCatalogRequest = null;
+  let cropCatalogCheckedAt = 0;
+  let cropSyncJob = null;
+  let cropSyncOwnJobId = '';
+  let cropSyncDeviceId = '';
+  let cropSyncBridgeRequest = null;
+  let cropSyncLastOffer = null;
+  let cropSyncStarting = false;
+  let cropSyncStatusRequest = null;
+  let cropSyncTimer = null;
+  let cropSyncError = '';
   let autoRefreshTimer = null;
   let visitorUsageTimer = null;
   let visitorUsageLoading = false;
@@ -152,6 +174,7 @@
     return {
       id: seed.id,
       name: seed.name,
+      iconUrl: seed.iconUrl || `./assets/crops/${seed.id}.png`,
       growthHours: Number(seed.growthTime) / 3600,
       harvestQuantity: Number(seed.harvestQuantity) || 0,
       harvestValueUsd: toUsd(seed.harvestValue),
@@ -159,7 +182,7 @@
       experienceValue: Number(seed.experienceValue) || 0,
       isVipOnly: Boolean(seed.isVipOnly),
       role: seed.role,
-      sortOrder: Number(seed.sortOrder) || 999
+      sortOrder: Number.isFinite(Number(seed.sortOrder)) ? Number(seed.sortOrder) : 999
     };
   }
 
@@ -454,6 +477,7 @@
       await loadSiteConfig(false);
       state.status = '管理员模式已开启。';
       render();
+      void refreshCropSyncPage();
       return true;
     } catch (_) {
       state.admin.busy = false;
@@ -1090,9 +1114,9 @@
     try {
       const encoded = location.hash.slice('#snapshot='.length);
       const snapshot = JSON.parse(decodeBase64Url(encoded));
-      if (!userscriptVersionSupported(snapshot.scriptVersion)) {
+      if (!userscriptVersionSupported(snapshot.scriptVersion, requiredUserscriptVersion())) {
         markUserscriptVersion(snapshot.scriptVersion);
-        const message = userscriptUpdateMessage(snapshot.scriptVersion);
+        const message = userscriptUpdateMessage(snapshot.scriptVersion, requiredUserscriptVersion());
         setSyncStatus('error', message);
         state.status = message;
         history.replaceState(null, '', location.pathname + location.search);
@@ -1140,30 +1164,44 @@
     if (state.config.autoUploadPrices) queueCloudSubmission(snapshot);
   }
 
-  async function loadCloudDefaultPrices(renderAfter) {
+  async function loadCloudDefaultPrices(renderAfter, force = false) {
     let changed = false;
+    let published = null;
     try {
-      const response = await fetch(CLOUD_DEFAULT_ENDPOINT, { headers: { accept: 'application/json' }, cache: 'default' });
-      if (!response.ok) return false;
-      const data = await response.json();
-      const snapshot = data && data.snapshot;
+      const response = await fetch(CLOUD_DEFAULT_ENDPOINT, {
+        headers: { accept: 'application/json', ...(force ? { 'cache-control': 'no-cache' } : {}) },
+        cache: force ? 'no-cache' : 'default',
+        signal: AbortSignal.timeout(8000)
+      });
+      if (response.ok) published = (await response.json())?.snapshot;
+    } catch (_) {}
+
+    try {
+      const catalogPrices = cropCatalog?.priceSnapshot;
+      const sourceTime = (snapshot) => Number(snapshot?.sourceUpdatedAt || snapshot?.capturedAt) || 0;
+      const snapshot = catalogPrices?.matched > 0
+        && (!published || (sourceTime(catalogPrices) >= sourceTime(published)
+          && Number(catalogPrices.capturedAt) > Number(published.capturedAt))) ? catalogPrices : published;
+      if (!snapshot) return false;
       const prices = snapshot && snapshot.prices && snapshot.prices.shop;
       const priceChangeRates = snapshot && (snapshot.priceChangeRates || snapshot.changeRates || snapshot.priceRates);
       const priceTrends = snapshot && (snapshot.priceTrends || snapshot.trends);
       const priceChangeWindows = snapshot && snapshot.priceChangeWindows;
-      const cloudHistoryCount = Number(snapshot && snapshot.historySnapshotCount);
+      const cloudHistoryCount = Number(published?.historySnapshotCount ?? snapshot.historySnapshotCount);
       const cleanCloudTrends = cleanTrendMap((priceTrends && priceTrends.shop) || {});
       const cleanCloudWindows = cleanPriceWindowCache(priceChangeWindows || {});
       const cloudCapturedAt = Number(snapshot && snapshot.capturedAt) || 0;
       const cloudSourceUpdatedAt = Number(snapshot && snapshot.sourceUpdatedAt) || cloudCapturedAt;
+      const previousObservedAt = Number(state.priceSyncObservedAt) || 0;
       if (cloudSourceUpdatedAt) {
-        const previousObservedAt = Number(state.priceSyncObservedAt) || 0;
         const previousNextAllowedAt = Number(state.priceSyncNextAllowedAt) || 0;
-        state.priceSyncObservedAt = Math.max(Number(state.priceSyncObservedAt) || 0, cloudSourceUpdatedAt);
-        state.priceSyncNextAllowedAt = nextFixedPriceCaptureAt(
-          cloudCapturedAt || cloudSourceUpdatedAt,
-          state.siteConfig && state.siteConfig.priceCaptureMinute
-        );
+        state.priceSyncObservedAt = Math.max(previousObservedAt, cloudSourceUpdatedAt);
+        if (cloudSourceUpdatedAt >= previousObservedAt) {
+          state.priceSyncNextAllowedAt = nextFixedPriceCaptureAt(
+            cloudCapturedAt || cloudSourceUpdatedAt,
+            state.siteConfig && state.siteConfig.priceCaptureMinute
+          );
+        }
         changed = changed
           || state.priceSyncObservedAt !== previousObservedAt
           || state.priceSyncNextAllowedAt !== previousNextAllowedAt;
@@ -1179,7 +1217,8 @@
         state.cloudDefaultAt = cloudCapturedAt;
         changed = true;
       }
-      const isNewerCloud = cloudCapturedAt && cloudCapturedAt > (Number(state.lastImportedAt) || 0);
+      const isNewerCloud = cloudCapturedAt > (Number(state.lastImportedAt) || 0)
+        && cloudSourceUpdatedAt >= previousObservedAt;
       const sameCaptureHasImprovedTrends = cloudCapturedAt === (Number(state.lastImportedAt) || 0)
         && PRICE_ALERT.shouldUseCloudTrendMap(state.priceTrends.shop, cleanCloudTrends, Object.keys(prices || {}));
       if (prices && sameCaptureHasImprovedTrends) {
@@ -1216,6 +1255,236 @@
     }
     if (changed && renderAfter) render();
     return changed;
+  }
+
+  function applyCropCatalog(catalog) {
+    const completedAt = Number(catalog?.completedAt);
+    const crops = catalog?.crops;
+    if (!CATALOG_VERSION_PATTERN.test(catalog?.version || '') || !Array.isArray(crops) || !crops.length
+        || !Number.isSafeInteger(completedAt) || completedAt <= (cropCatalog?.completedAt || 0)
+        || crops.some((crop) => typeof crop?.id !== 'string' || !CROP_ID_PATTERN.test(crop.id)
+          || typeof crop.name !== 'string' || !Number.isFinite(Number(crop.growthTime)))
+        || new Set(crops.map((crop) => crop.id)).size !== crops.length) return false;
+    if (catalog.version !== cropCatalog?.version) {
+      SEEDS = crops.map((crop) => normalizeSeed({
+        ...crop, iconUrl: `/api/crop-image/${catalog.version}/${crop.id}.png`
+      }));
+      for (const seed of SEEDS) SEED_BY_ID[seed.id] = seed;
+    }
+    cropCatalog = { ...catalog, completedAt };
+    if (state.userscriptVersion) markUserscriptVersion(state.userscriptVersion);
+    return true;
+  }
+
+  function loadCropCatalog(force = false) {
+    if (cropCatalogRequest) return cropCatalogRequest;
+    cropCatalogRequest = (async () => {
+      try {
+        const response = await fetch(CROP_CATALOG_ENDPOINT, {
+          headers: { accept: 'application/json', ...(force ? { 'cache-control': 'no-cache' } : {}) },
+          cache: force ? 'no-cache' : 'default',
+          signal: AbortSignal.timeout(6000)
+        });
+        if (!response.ok) return false;
+        const data = await response.json();
+        if (!applyCropCatalog(data.catalog)) return false;
+        try { localStorage.setItem(CROP_CATALOG_STORE_KEY, JSON.stringify(cropCatalog)); } catch (_) {}
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        cropCatalogCheckedAt = Date.now();
+        cropCatalogRequest = null;
+      }
+    })();
+    return cropCatalogRequest;
+  }
+
+  function requiredUserscriptVersion() {
+    return cropCatalog ? CROP_SYNC_SCRIPT_VERSION : REQUIRED_USERSCRIPT_VERSION;
+  }
+
+  function cropSyncEnabled() {
+    return priceCaptureIsEnabled() && cloudUploadIsEnabled();
+  }
+
+  function cropSyncScriptReady() {
+    return state.scriptBridgeReady && userscriptVersionSupported(state.userscriptVersion, CROP_SYNC_SCRIPT_VERSION);
+  }
+
+  function cropSyncActive() {
+    return cropSyncJob?.state === 'waiting' || cropSyncJob?.state === 'running';
+  }
+
+  function cropSyncFailureMessage(code, cropId) {
+    const crop = SEED_BY_ID[cropId]?.name || cropId;
+    const messages = {
+      no_device: '暂时没有可用设备。请登录农场并启用新版脚本后重试。',
+      cdk_login_required: '请登录农场后再试。',
+      cdk_waiting: '农场访问受限，请打开农场完成排队。',
+      catalog_incomplete: '农场返回的图鉴不完整。',
+      invalid_catalog: '农场返回的图鉴不完整。',
+      image_unavailable: crop ? `无法读取「${crop}」的作物图片。` : '无法读取作物图片。',
+      invalid_image: crop ? `「${crop}」的作物图片校验失败。` : '作物图片校验失败。',
+      prices_unavailable: '暂时读取不到交易所报价。',
+      invalid_price: '交易所报价校验失败。',
+      catalog_too_large: '作物资料超出单次更新容量。',
+      crop_sync_disabled: '请在管理员控制中开启价格抓取和云端上传。',
+      publication_failed: '发布失败，请稍后重试。',
+      connection_lost: '采集设备已断开。'
+    };
+    return messages[code] || '作物同步服务暂时不可用，请稍后重试。';
+  }
+
+  function cropSyncStatusView() {
+    const job = cropSyncJob;
+    const last = job?.last || cropCatalog?.summary;
+    const enabled = cropSyncEnabled();
+    const busy = cropSyncStarting || cropSyncActive();
+    const summary = last?.completedAt
+      ? `上次更新 ${formatTime(last.completedAt)} · ${last.crops} 种作物 · ${last.images} 张图片 · ${last.quotes} 项报价`
+      : '尚无全量更新记录';
+    let status = '';
+    if (cropSyncError) status = cropSyncError;
+    else if (cropSyncStarting) status = '正在创建更新任务…';
+    else if (job?.state === 'waiting') status = job.error
+      ? `${cropSyncFailureMessage(job.error, job.cropId)} 等待可用设备接手。`
+      : '等待可用设备开始采集…';
+    else if (job?.state === 'running') {
+      const labels = { catalog: '正在读取作物图鉴', prices: '正在读取交易所报价', images: '正在下载作物图片', publishing: '正在校验并发布新版作物资料' };
+      const progress = job.total && ['catalog', 'images'].includes(job.phase) ? ` · ${job.completed} / ${job.total}` : '…';
+      status = (labels[job.phase] || '正在更新作物资料') + progress;
+    } else if (job?.state === 'failed') status = cropSyncFailureMessage(job.error, job.cropId);
+    else if (!enabled) status = cropSyncFailureMessage('crop_sync_disabled');
+    else if (job?.state === 'succeeded') status = '作物资料已更新。';
+    return {
+      status,
+      summary,
+      disabled: busy || !enabled,
+      buttonText: busy ? '更新中…' : '一键更新作物'
+    };
+  }
+
+  function updateCropSyncUi() {
+    const status = document.getElementById('cropSyncStatus');
+    if (!status) return;
+    const view = cropSyncStatusView();
+    if (status.textContent !== view.status) status.textContent = view.status;
+    const summary = document.getElementById('cropSyncSummary');
+    if (summary.textContent !== view.summary) summary.textContent = view.summary;
+    const button = document.querySelector('[data-action="start-crop-sync"]');
+    if (button) {
+      button.disabled = view.disabled;
+      button.textContent = view.buttonText;
+    }
+  }
+
+  function offerCropSync() {
+    const job = cropSyncJob;
+    if (job?.state !== 'waiting' || !cropSyncEnabled() || !cropSyncScriptReady()
+        || !(state.config.allowSyncNode || job.id === cropSyncOwnJobId)
+        || Number(job.retryAt || 0) > Date.now() || (cropSyncBridgeRequest?.expiresAt || 0) > Date.now()
+        || (cropSyncLastOffer?.jobId === job.id && Date.now() - cropSyncLastOffer.at < 4000)
+        || (document.visibilityState && document.visibilityState !== 'visible')) return;
+    cropSyncDeviceId ||= crypto.randomUUID();
+    const id = crypto.randomUUID();
+    cropSyncBridgeRequest = { id, expiresAt: Date.now() + 95_000 };
+    cropSyncLastOffer = { jobId: job.id, at: Date.now() };
+    window.postMessage({
+      type: CROP_SYNC_BRIDGE_REQUEST, requestId: id, jobId: job.id, deviceId: cropSyncDeviceId
+    }, location.origin);
+  }
+
+  function pollCropSync() {
+    if (cropSyncStatusRequest) return cropSyncStatusRequest;
+    cropSyncStatusRequest = (async () => {
+      try {
+        const response = await fetch(CROP_SYNC_ENDPOINT, {
+          headers: { accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(6000)
+        });
+        if (response.ok) {
+          const data = await response.json();
+          cropSyncJob = data.job;
+          offerCropSync();
+        }
+      } catch (_) {
+        // A temporary disconnection leaves the last known status in view.
+      } finally {
+        cropSyncStatusRequest = null;
+        updateCropSyncUi();
+      }
+    })();
+    return cropSyncStatusRequest;
+  }
+
+  async function refreshCropSyncPage(forceCatalog = false) {
+    window.clearTimeout(cropSyncTimer);
+    if (!appReady || (document.visibilityState && document.visibilityState !== 'visible')) return;
+    const watch = (state.view === 'settings' && state.admin.authenticated) || state.config.allowSyncNode
+      || (cropSyncOwnJobId && (!cropSyncJob || (cropSyncActive() && cropSyncJob.id === cropSyncOwnJobId)));
+    if (watch && !cropSyncStarting) await pollCropSync();
+    const publishedAt = Number(cropSyncJob?.last?.completedAt) || 0;
+    const pendingCatalog = publishedAt > (cropCatalog?.completedAt || 0);
+    if (forceCatalog || pendingCatalog || Date.now() - cropCatalogCheckedAt > 60_000) {
+      const changed = await loadCropCatalog(forceCatalog || pendingCatalog);
+      if (changed) {
+        state.historyLoadedAt = 0;
+        await loadCloudDefaultPrices(false, true);
+        scheduleAutoRefresh();
+        if (state.view === 'history') await loadHistoryAlerts(true);
+        if (state.view !== 'settings') render();
+      }
+    }
+    updateCropSyncUi();
+    window.clearTimeout(cropSyncTimer);
+    cropSyncTimer = window.setTimeout(refreshCropSyncPage, watch ? (cropSyncActive() ? 4000 : 12_000) : 60_000);
+  }
+
+  async function startCropSync() {
+    if (!state.admin.authenticated || !cropSyncEnabled() || cropSyncStarting || cropSyncActive()) return;
+    cropSyncStarting = true;
+    cropSyncError = '';
+    updateCropSyncUi();
+    try {
+      if (cropSyncStatusRequest) await cropSyncStatusRequest;
+      cropSyncDeviceId ||= crypto.randomUUID();
+      const response = await fetch(ADMIN_CROP_SYNC_ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [ADMIN_CSRF_HEADER]: state.admin.csrfToken },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({ deviceId: cropSyncScriptReady() ? cropSyncDeviceId : '' })
+      });
+      const data = await response.json();
+      if (response.status === 401 || (response.status === 403 && data.error !== 'crop_sync_disabled')) {
+        clearAdminSession('管理员会话已失效，请重新登录后更新作物。');
+        render();
+      } else if (!response.ok || !data.job) {
+        cropSyncError = cropSyncFailureMessage(data.error);
+      } else {
+        cropSyncJob = data.job;
+        cropSyncOwnJobId = data.job.id;
+        try {
+          sessionStorage.setItem(CROP_SYNC_TAB_KEY, JSON.stringify({ jobId: cropSyncOwnJobId, deviceId: cropSyncDeviceId }));
+        } catch (_) {}
+        offerCropSync();
+      }
+    } catch (_) {
+      cropSyncError = cropSyncFailureMessage('crop_sync_unavailable');
+    } finally {
+      cropSyncStarting = false;
+      updateCropSyncUi();
+      void refreshCropSyncPage();
+    }
+  }
+
+  function installCropSyncLifecycleListeners() {
+    const wake = () => { void refreshCropSyncPage(); };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('pageshow', wake);
+    wake();
   }
 
   async function loadCloudPriceTrend(windowValue, force) {
@@ -1402,14 +1671,20 @@
     priceBridgeListenerInstalled = true;
     window.addEventListener('message', (event) => {
       const data = event && event.data;
-      if (event.origin !== location.origin || !data || data.type !== BRIDGE_READY) return;
+      if (event.origin !== location.origin || !data) return;
+      if (data.type === CROP_SYNC_BRIDGE_RESPONSE && data.requestId === cropSyncBridgeRequest?.id) {
+        cropSyncBridgeRequest = null;
+        void refreshCropSyncPage();
+        return;
+      }
+      if (data.type !== BRIDGE_READY) return;
       const wasMissing = state.scriptMissing;
       state.scriptBridgeReady = true;
       markUserscriptVersion(data.scriptVersion);
       state.scriptMissing = false;
       renderUserscriptLink();
       if (state.scriptUpdateRequired) {
-        const message = userscriptUpdateMessage(data.scriptVersion);
+        const message = userscriptUpdateMessage(data.scriptVersion, requiredUserscriptVersion());
         setSyncStatus('error', message);
         state.status = message;
         render();
@@ -1420,6 +1695,8 @@
         state.status = '用户脚本已连接，点击“立即刷新”获取价格。';
       }
       if (appReady) {
+        updateCropSyncUi();
+        offerCropSync();
         runAutoRefresh();
         scheduleAutoRefresh();
       }
@@ -1440,8 +1717,8 @@
     return 0;
   }
 
-  function userscriptVersionSupported(version) {
-    return Boolean(String(version || '').trim()) && compareVersions(version, REQUIRED_USERSCRIPT_VERSION) >= 0;
+  function userscriptVersionSupported(version, minimum = REQUIRED_USERSCRIPT_VERSION) {
+    return Boolean(String(version || '').trim()) && compareVersions(version, minimum) >= 0;
   }
 
   function userscriptUpdateError(version = '') {
@@ -1454,23 +1731,23 @@
     return error;
   }
 
-  function userscriptMissingMessage(unresponsive = false) {
+  function userscriptMissingMessage(unresponsive = false, minimum = REQUIRED_USERSCRIPT_VERSION) {
     return unresponsive
       ? '同步脚本未响应，请刷新 CDK 页面后重试'
-      : `未检测到可用的同步脚本，请安装并启用 v${REQUIRED_USERSCRIPT_VERSION} 后重试`;
+      : `未检测到可用的同步脚本，请安装并启用 v${minimum} 后重试`;
   }
 
-  function userscriptUpdateMessage(version = '') {
+  function userscriptUpdateMessage(version = '', minimum = REQUIRED_USERSCRIPT_VERSION) {
     const normalized = String(version || '').trim();
     return normalized
-      ? `检测到旧版同步脚本 v${normalized}，请更新到 v${REQUIRED_USERSCRIPT_VERSION}`
-      : `同步脚本需要更新到 v${REQUIRED_USERSCRIPT_VERSION}`;
+      ? `检测到旧版同步脚本 v${normalized}，请更新到 v${minimum}`
+      : `同步脚本需要更新到 v${minimum}`;
   }
 
   function syncBridgeErrorMessage(data) {
     const code = String(data && (data.errorCode || data.code) || '').trim();
     if (code === 'sync_disabled') return syncDisabledMessage();
-    if (code === 'script_update_required') return userscriptUpdateMessage(data && data.scriptVersion);
+    if (code === 'script_update_required') return userscriptUpdateMessage(data?.scriptVersion, data?.requiredScriptVersion || undefined);
     if (code === 'price_sync_gate_unavailable') return '价格同步服务暂时不可用，请稍后重试';
     return String(data && data.error || '脚本未返回价格');
   }
@@ -1494,7 +1771,7 @@
 
   function markUserscriptVersion(version) {
     state.userscriptVersion = String(version || '').trim();
-    state.scriptUpdateRequired = !userscriptVersionSupported(state.userscriptVersion);
+    state.scriptUpdateRequired = !userscriptVersionSupported(state.userscriptVersion, requiredUserscriptVersion());
     state.scriptMissing = false;
     renderUserscriptLink();
     return !state.scriptUpdateRequired;
@@ -1531,7 +1808,7 @@
       state.scriptBridgeReady = true;
       markUserscriptVersion(data.scriptVersion);
       if (state.scriptUpdateRequired) {
-        const message = userscriptUpdateMessage(data.scriptVersion);
+        const message = userscriptUpdateMessage(data.scriptVersion, requiredUserscriptVersion());
         setSyncStatus('error', message);
         state.status = message;
         render();
@@ -1582,7 +1859,7 @@
     timer = window.setTimeout(() => {
       cleanup();
       state.scriptMissing = true;
-      const message = userscriptMissingMessage(state.scriptBridgeReady);
+      const message = userscriptMissingMessage(state.scriptBridgeReady, requiredUserscriptVersion());
       setSyncStatus('error', message);
       state.status = message;
       renderUserscriptLink();
@@ -1643,6 +1920,7 @@
   function cleanPriceMap(map) {
     const out = {};
     Object.keys(map || {}).forEach((key) => {
+      if (map[key] == null || map[key] === '') return;
       const value = Number(map[key]);
       if (Number.isFinite(value) && value >= 0) out[key] = value;
     });
@@ -2211,7 +2489,9 @@
               const anomaly = item.severity === 'anomaly';
               return `
                 <div class="price-alert-item ${item.severity}" role="listitem">
-                  <img class="price-alert-item-image" src="./assets/crops/${escapeHtml(item.seedId)}.png" alt="" onerror="this.style.display='none'" />
+                  ${SEED_BY_ID[item.seedId]
+                    ? `<img class="price-alert-item-image" src="${escapeHtml(SEED_BY_ID[item.seedId].iconUrl)}" alt="" onerror="this.style.visibility='hidden'" />`
+                    : '<span class="price-alert-item-image" aria-hidden="true"></span>'}
                   <strong class="price-alert-item-name">${escapeHtml(item.name)}</strong>
                   <span class="price-alert-severity ${item.severity}">${anomaly ? '异常' : '普通'}</span>
                   <span class="price-alert-item-rate">${formatSignedPercent(item.rate)}</span>
@@ -2379,12 +2659,10 @@
 
   function renderHistorySnapshot(record) {
     const expanded = state.historyExpandedKey === record.key;
-    const priceItems = SEEDS
-      .filter((seed) => Number.isFinite(Number(record.prices[seed.id])))
-      .map((seed) => ({
-        seed,
-        price: Number(record.prices[seed.id])
-      }));
+    const priceItems = Object.entries(record.prices)
+      .filter(([id, price]) => CROP_ID_PATTERN.test(id) && Number.isFinite(price))
+      .map(([id, price]) => ({ seed: SEED_BY_ID[id] || { name: id, sortOrder: Infinity }, price }))
+      .sort((a, b) => (a.seed.sortOrder - b.seed.sortOrder) || a.seed.name.localeCompare(b.seed.name));
     const sourceLabel = record.sources.length > 1
       ? '本地 + 云端'
       : record.sources[0] === 'cloud' ? '云端' : '本地';
@@ -2403,7 +2681,7 @@
           <div class="history-snapshot-prices">
             ${priceItems.map(({ seed, price }) => `
               <div class="history-snapshot-price">
-                <img src="./assets/crops/${escapeHtml(seed.id)}.png" alt="" loading="lazy" onerror="this.style.display='none'" />
+                ${seed.iconUrl ? `<img src="${escapeHtml(seed.iconUrl)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'" />` : '<span aria-hidden="true"></span>'}
                 <span>${escapeHtml(seed.name)}</span>
                 <strong>$${formatNumber(price, 5)}</strong>
               </div>
@@ -3483,7 +3761,7 @@
         <section class="crop-trend-modal" role="dialog" aria-modal="true" aria-labelledby="cropTrendTitle">
           <header class="crop-trend-modal-head">
             <div class="crop-trend-modal-title">
-              <img class="crop-trend-modal-icon" src="./assets/crops/${escapeHtml(seed.id)}.png" alt="" onerror="this.style.display='none'" />
+              <img class="crop-trend-modal-icon" src="${escapeHtml(seed.iconUrl)}" alt="" onerror="this.style.display='none'" />
               <div>
                 <h2 id="cropTrendTitle">${escapeHtml(seed.name)}价格曲线</h2>
                 <p>${trend.sourceLabel}${Number.isFinite(currentPrice) ? ` · 当前 ${formatUsd(currentPrice)}` : ''}</p>
@@ -3587,10 +3865,10 @@
       return { state: 'busy', text: '正在同步…' };
     }
     if (state.scriptUpdateRequired) {
-      return { state: 'error', text: userscriptUpdateMessage(state.userscriptVersion) };
+      return { state: 'error', text: userscriptUpdateMessage(state.userscriptVersion, requiredUserscriptVersion()) };
     }
     if (state.scriptMissing) {
-      return { state: 'error', text: userscriptMissingMessage(state.scriptBridgeReady) };
+      return { state: 'error', text: userscriptMissingMessage(state.scriptBridgeReady, requiredUserscriptVersion()) };
     }
     if (state.error) {
       return { state: 'error', text: state.error };
@@ -3791,7 +4069,7 @@
           <span class="seed-vip-badge ${row.seed.isVipOnly ? 'vip' : 'normal'}">${row.seed.isVipOnly ? 'VIP' : '普通'}</span>
           ${role ? `<abbr class="seed-role-badge ${row.seed.role}" title="${role.title}">${role.label}</abbr>` : ''}
         </span></td>
-        <td><div class="crop-cell"><img class="crop-icon" src="./assets/crops/${escapeHtml(row.seed.id)}.png" alt="" loading="lazy" onerror="this.style.display='none'"/><strong class="crop-name">${escapeHtml(row.seed.name)}</strong></div></td>
+        <td><div class="crop-cell"><img class="crop-icon" src="${escapeHtml(row.seed.iconUrl)}" alt="" loading="lazy" onerror="this.style.display='none'"/><strong class="crop-name">${escapeHtml(row.seed.name)}</strong></div></td>
         <td title="毛产量 / 卖出产量（扣 1 留种）">${formatNumber(row.stats.grossYield, 0)}/${formatNumber(row.stats.saleYield, 0)}</td>
         <td>${formatNumber(row.stats.growthHours, 2)}</td>
         <td>${formatNumber(row.stats.dailyCycles, 2)}</td>
@@ -3811,6 +4089,7 @@
   function renderAdminPanel() {
     const config = state.siteConfig || DEFAULT_SITE_CONFIG;
     const admin = state.admin || {};
+    const cropSync = admin.authenticated ? cropSyncStatusView() : null;
     const loginDialog = admin.loginOpen && !admin.authenticated
       ? `
         <div class="admin-login-backdrop" data-admin-login-backdrop>
@@ -3833,14 +4112,23 @@
       <section class="settings-panel settings-group-wide settings-admin-panel" data-settings-group="admin">
         <div class="settings-head compact">
           <div>
-            <span class="settings-kicker">受保护入口</span>
             <h2>管理员控制</h2>
-            <p>${admin.authenticated ? '管理站点访问、价格抓取、云端上传和维护提示。' : '只有管理员登录后才能修改站点功能开关。'}</p>
+            ${admin.authenticated ? '' : '<p>登录后可更新作物资料和管理站点配置。</p>'}
           </div>
           ${admin.authenticated ? '<span class="admin-session-badge">管理员已登录</span>' : ''}
         </div>
         ${admin.authenticated
           ? `
+            <div class="settings-row admin-crop-sync">
+              <div class="admin-crop-copy">
+                <strong class="settings-row-title">作物更新</strong>
+                <span id="cropSyncStatus" class="admin-crop-status" role="status" aria-live="polite">${escapeHtml(cropSync.status)}</span>
+                <small id="cropSyncSummary">${escapeHtml(cropSync.summary)}</small>
+              </div>
+              <div class="settings-actions">
+                <button type="button" class="btn primary" data-action="start-crop-sync" ${cropSync.disabled ? 'disabled' : ''}>${cropSync.buttonText}</button>
+              </div>
+            </div>
             <div class="toggle-list admin-control-grid">
               <label class="toggle-row">
                 <span class="toggle-text"><strong>站点访问</strong><small>关闭后保留已有数据，只显示维护状态。</small></span>
@@ -3880,25 +4168,39 @@
   }
 
   function renderSettings() {
+    const theme = themeMode();
     return `
       <div class="settings settings-page">
+        <section class="settings-panel settings-group-appearance" data-settings-group="appearance">
+          <div class="settings-head compact">
+            <h2>外观</h2>
+          </div>
+          <div class="theme-segment" role="group" aria-label="主题">
+            <button type="button" data-theme-mode="system" aria-pressed="${theme === 'system'}">跟随系统</button>
+            <button type="button" data-theme-mode="light" aria-pressed="${theme === 'light'}">亮色</button>
+            <button type="button" data-theme-mode="dark" aria-pressed="${theme === 'dark'}">暗色</button>
+          </div>
+        </section>
+
+        <section class="settings-panel settings-group-privacy" data-settings-group="privacy">
+          <div class="settings-head compact">
+            <div>
+              <h2>隐私与云端</h2>
+              <p>云端保存公开图鉴、图片与价格快照。</p>
+            </div>
+          </div>
+          <div class="settings-copy">同步时，农场账号和登录凭据留在浏览器内。收益表的价格仍可单独上传。</div>
+        </section>
+
         <div class="settings-status" role="status" aria-live="polite">${escapeHtml(state.status)}</div>
 
         <section class="settings-panel settings-group-wide settings-group-sync" data-settings-group="sync">
           <div class="settings-head compact">
-            <div>
-              <span class="settings-kicker">数据来源与协助</span>
-              <h2>同步协助</h2>
-              <p>自动刷新、自动上传和脚本入口已放在收益表刷新行最右侧。</p>
-            </div>
+            <h2>同步协助</h2>
           </div>
-          <div class="settings-sync-note">
-            <strong>脚本状态：${state.scriptUpdateRequired ? '需要更新' : state.userscriptVersion ? `v${escapeHtml(state.userscriptVersion)}` : '尚未连接'}</strong>
-            <span>价格导入仍只在当前浏览器内读取 CDK；关闭同步协助不会影响正常使用。</span>
-          </div>
-          <div class="toggle-list settings-toggle-grid">
-            <label class="toggle-row toggle-row-emphasis">
-              <span class="toggle-text"><strong>允许本设备协助同步</strong><small>仅在页面打开期间参与随机作物资料同步，不上传账号、Cookie 或个人数据</small></span>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span class="toggle-text"><strong>允许本设备协助同步</strong><small>登录农场、启用新版脚本并打开仪表盘时，可接手管理员发起的更新。</small></span>
               <span class="toggle-control"><input id="allowSyncNode" type="checkbox" ${state.config.allowSyncNode ? 'checked' : ''} /><span class="toggle-track"></span></span>
             </label>
           </div>
@@ -3912,12 +4214,15 @@
             </div>
           </div>
           <div class="price-alert-thresholds">
-            <label class="price-alert-threshold-field">普通暴涨阈值
-              <span class="price-alert-threshold-input"><input id="priceAlertNormalThreshold" class="field" type="number" min="0" step="0.1" value="${state.config.priceAlertNormalThreshold}" /><b>%</b></span>
+            <label class="settings-row">
+              <span class="settings-row-title">普通暴涨阈值</span>
+              <span class="price-alert-threshold-input"><input id="priceAlertNormalThreshold" class="field" type="number" min="0" step="0.1" inputmode="decimal" value="${state.config.priceAlertNormalThreshold}" aria-describedby="priceAlertThresholdUnit" /><span aria-hidden="true">%</span></span>
             </label>
-            <label class="price-alert-threshold-field">异常暴涨阈值
-              <span class="price-alert-threshold-input"><input id="priceAlertAnomalyThreshold" class="field" type="number" min="0" step="0.1" value="${state.config.priceAlertAnomalyThreshold}" /><b>%</b></span>
+            <label class="settings-row">
+              <span class="settings-row-title">异常暴涨阈值</span>
+              <span class="price-alert-threshold-input"><input id="priceAlertAnomalyThreshold" class="field" type="number" min="0" step="0.1" inputmode="decimal" value="${state.config.priceAlertAnomalyThreshold}" aria-describedby="priceAlertThresholdUnit" /><span aria-hidden="true">%</span></span>
             </label>
+            <span id="priceAlertThresholdUnit" hidden>单位为百分比</span>
           </div>
           <div class="toggle-list">
             <label class="toggle-row">
@@ -3929,30 +4234,6 @@
               <span class="toggle-control"><input id="inAppPriceAlerts" type="checkbox" ${state.config.inAppPriceAlerts ? 'checked' : ''} /><span class="toggle-track"></span></span>
             </label>
           </div>
-        </section>
-
-        <section class="settings-panel settings-group-appearance" data-settings-group="appearance">
-          <div class="settings-head compact">
-            <div>
-              <h2>外观</h2>
-              <p>选择亮色、暗色或跟随系统。</p>
-            </div>
-          </div>
-          <div class="theme-segment" role="group" aria-label="主题模式">
-            <button type="button" data-theme-mode="system" class="${themeMode() === 'system' ? 'active' : ''}">跟随系统</button>
-            <button type="button" data-theme-mode="light" class="${themeMode() === 'light' ? 'active' : ''}">亮色</button>
-            <button type="button" data-theme-mode="dark" class="${themeMode() === 'dark' ? 'active' : ''}">暗色</button>
-          </div>
-        </section>
-
-        <section class="settings-panel settings-group-privacy" data-settings-group="privacy">
-          <div class="settings-head compact">
-            <div>
-              <h2>隐私与云端</h2>
-              <p>按时间取新，云端只保存价格快照。</p>
-            </div>
-          </div>
-          <div class="settings-copy">价格数据通过脚本消息或 <span class="code">#snapshot</span> 带回本页。只有点击“上传云端”或开启自动上传时，价格和时间才会提交到云端校验池。</div>
         </section>
 
         <section class="settings-panel settings-group-wide settings-group-data settings-manage" data-settings-group="data">
@@ -3987,6 +4268,7 @@
           historyPromise.then(() => render()).catch(() => render());
         }
         render();
+        if (state.view === 'settings') void refreshCropSyncPage();
       });
     });
     document.querySelectorAll('[data-action]').forEach((button) => {
@@ -4145,10 +4427,12 @@
     });
     document.querySelectorAll('[data-theme-mode]').forEach((button) => {
       button.addEventListener('click', () => {
-        state.config.theme = button.dataset.themeMode || 'system';
+        const theme = button.dataset.themeMode;
+        state.config.theme = theme;
         applyTheme();
         saveState();
         render();
+        document.querySelector(`[data-theme-mode="${theme}"]`)?.focus({ preventScroll: true });
       });
     });
     const autoRefreshPrices = document.getElementById('autoRefreshPrices');
@@ -4177,6 +4461,7 @@
         : '已关闭本设备作物资料同步协助。';
       saveState();
       render();
+      void refreshCropSyncPage();
     });
     const browserPriceAlerts = document.getElementById('browserPriceAlerts');
     if (browserPriceAlerts) browserPriceAlerts.addEventListener('change', () => {
@@ -4223,7 +4508,11 @@
 
   async function handleAction(event) {
     const action = event.currentTarget.dataset.action;
-    if (action === 'settings') { state.view = 'settings'; render(); return; }
+    if (action === 'settings') { state.view = 'settings'; render(); void refreshCropSyncPage(); return; }
+    if (action === 'start-crop-sync') {
+      await startCropSync();
+      return;
+    }
     if (action === 'refresh-history') {
       state.historyVisibleCount = HISTORY_PAGE_SIZE;
       state.historyExpandedKey = '';
@@ -4488,7 +4777,15 @@
 
   async function init() {
     installPriceBridgeListener();
-    await loadSiteConfig(false);
+    try {
+      applyCropCatalog(JSON.parse(localStorage.getItem(CROP_CATALOG_STORE_KEY) || 'null'));
+    } catch (_) {}
+    try {
+      const tab = JSON.parse(sessionStorage.getItem(CROP_SYNC_TAB_KEY) || 'null');
+      cropSyncOwnJobId = tab?.jobId || '';
+      cropSyncDeviceId = tab?.deviceId || '';
+    } catch (_) {}
+    await Promise.all([loadSiteConfig(false), loadCropCatalog()]);
     await restoreAdminSession();
     installAutoRefreshLifecycleListeners();
     window.addEventListener('resize', scheduleTrendChartViewportRefresh, { passive: true });
@@ -4507,6 +4804,7 @@
     void loadVisitorUsage();
     installVisitorUsageLifecycleListeners();
     appReady = true;
+    installCropSyncLifecycleListeners();
     window.setTimeout(runAutoRefresh, 600);
     scheduleAutoRefresh();
   }

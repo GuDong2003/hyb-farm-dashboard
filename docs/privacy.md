@@ -38,6 +38,10 @@ hashed submitter fingerprint for abuse resistance
 It does not intentionally upload farm layout, account identity, inventory, cookies, or private profile data.
 The locally captured total experience and unlocked land levels are removed before any price snapshot upload.
 
+## Crop Catalog Sync
+
+An administrator starts a full catalog update in Settings. The current browser or an opted-in browser uses its existing farm login to read the public crop catalog, mature crop images, and exchange quotes. The Worker receives those public fields and temporary job credentials. The farm session stays in the browser. The accepted catalog, versioned images, and latest eligible price snapshot are stored in D1.
+
 ## Anonymous Visitor Count
 
 The top-bar cumulative visitor badge uses a random browser-local visitor ID. On the first visit the Worker hashes that ID and stores only the hash marker plus an aggregate count in a Durable Object; the object serializes the counter operation. Visitor requests do not read or write D1 or KV, and later visits reuse the local marker and read the current count without browser or edge caching. This is an approximate anonymous browser/device count, not an account or person identifier.
@@ -53,7 +57,7 @@ GET /style.css
 GET /api/default-prices
 ```
 
-When cloud upload is used, Cloudflare D1 stores public crop price submissions and the accepted default price snapshot. The submitted IP/User-Agent fingerprint is hashed before storage.
+Cloudflare D1 stores public crop price submissions, the accepted default price snapshot, and published crop catalogs and mature images. The IP/User-Agent fingerprint for ordinary price submissions is hashed before storage.
 
 ## GitHub And Secrets
 
