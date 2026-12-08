@@ -3670,7 +3670,7 @@
         ${!captureEnabled
           ? `<span class="bookmarklet secondary is-disabled" id="userscriptInstallLink" aria-disabled="true">${USERSCRIPT_DISABLED_MESSAGE}</span>`
           : `<a class="bookmarklet secondary${state.scriptUpdateRequired || state.scriptMissing ? ' is-update-required' : ''}" id="userscriptInstallLink" href="${USERSCRIPT_URL}" target="_blank" rel="noopener noreferrer">${state.scriptUpdateRequired ? '更新用户脚本' : '安装用户脚本'}</a>`}
-        <a class="bookmarklet secondary" href="https://cdk.hybgzs.com/" target="_blank" rel="noopener noreferrer">打开 CDK</a>
+        <a class="bookmarklet secondary" href="https://cdk.hybgzs.com/" target="_blank" rel="noopener noreferrer">打开农场</a>
       </div>
     `;
   }
