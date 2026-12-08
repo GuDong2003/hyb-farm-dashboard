@@ -9,10 +9,10 @@ const [app, userscript, style] = await Promise.all([
 ]);
 
 test('farm userscript publishes a version and Tampermonkey update URLs', () => {
-  assert.match(userscript, /@version\s+0\.6\.1/);
+  assert.match(userscript, /@version\s+0\.6\.2/);
   assert.match(userscript, /@updateURL\s+https:\/\/hyb\.gudong226\.com\/userscripts\/hyb-farm-dashboard-capture\.user\.js/);
   assert.match(userscript, /@downloadURL\s+https:\/\/hyb\.gudong226\.com\/userscripts\/hyb-farm-dashboard-capture\.user\.js/);
-  assert.match(userscript, /const SCRIPT_VERSION\s*=\s*'0\.6\.1'/);
+  assert.match(userscript, /const SCRIPT_VERSION\s*=\s*'0\.6\.2'/);
   assert.match(userscript, /scriptVersion:\s*SCRIPT_VERSION/);
   assert.match(userscript, /type:\s*BRIDGE_READY,\s*scriptVersion:\s*SCRIPT_VERSION/);
   assert.match(userscript, /scriptVersion:\s*SCRIPT_VERSION,[\s\S]*?prices:/);
@@ -37,17 +37,17 @@ test('farm dashboard compares bridge versions and marks the update link', () => 
     'REQUIRED_USERSCRIPT_VERSION',
     `${helperSource}; return { compareVersions, userscriptVersionSupported };`
   );
-  const helpers = createHelpers('0.6.0');
-  assert.equal(helpers.compareVersions('0.6.0', '0.6.0'), 0);
-  assert.equal(helpers.compareVersions('0.5.1', '0.6.0'), -1);
-  assert.equal(helpers.compareVersions('0.6.1', '0.6.0'), 1);
-  assert.equal(helpers.userscriptVersionSupported('0.5.1'), false);
-  assert.equal(helpers.userscriptVersionSupported('0.6.0'), true);
-  assert.equal(helpers.userscriptVersionSupported('0.6.1'), true);
+  const helpers = createHelpers('0.6.2');
+  assert.equal(helpers.compareVersions('0.6.2', '0.6.2'), 0);
+  assert.equal(helpers.compareVersions('0.6.1', '0.6.2'), -1);
+  assert.equal(helpers.compareVersions('0.10.0', '0.6.2'), 1);
+  assert.equal(helpers.userscriptVersionSupported('0.6.0'), false);
+  assert.equal(helpers.userscriptVersionSupported('0.6.1'), false);
+  assert.equal(helpers.userscriptVersionSupported('0.6.2'), true);
   assert.equal(helpers.userscriptVersionSupported('0.4.0'), false);
   assert.equal(helpers.userscriptVersionSupported(''), false);
 
-  assert.match(app, /const REQUIRED_USERSCRIPT_VERSION\s*=\s*'0\.6\.0'/);
+  assert.match(app, /const REQUIRED_USERSCRIPT_VERSION\s*=\s*'0\.6\.2'/);
   assert.match(app, /markUserscriptVersion\(data\.scriptVersion\)/);
   assert.match(app, /link\.textContent\s*=\s*state\.scriptUpdateRequired \? '更新用户脚本' : '安装用户脚本'/);
   assert.match(app, /link\.classList\.toggle\('is-update-required', state\.scriptUpdateRequired \|\| state\.scriptMissing\)/);
@@ -80,11 +80,11 @@ test('dashboard uses distinct messages for missing, outdated, and unresponsive s
     'REQUIRED_USERSCRIPT_VERSION',
     `${helperSource}; return { userscriptMissingMessage, userscriptUpdateMessage };`
   );
-  const helpers = createHelpers('0.6.0');
-  assert.equal(helpers.userscriptMissingMessage(false), '未检测到可用的同步脚本，请安装并启用 v0.6.0 后重试');
+  const helpers = createHelpers('0.6.2');
+  assert.equal(helpers.userscriptMissingMessage(false), '未检测到可用的同步脚本，请安装并启用 v0.6.2 后重试');
   assert.equal(helpers.userscriptMissingMessage(true), '同步脚本未响应，请刷新 CDK 页面后重试');
-  assert.equal(helpers.userscriptUpdateMessage('0.5.1'), '检测到旧版同步脚本 v0.5.1，请更新到 v0.6.0');
-  assert.equal(helpers.userscriptUpdateMessage(''), '同步脚本需要更新到 v0.6.0');
+  assert.equal(helpers.userscriptUpdateMessage('0.6.1'), '检测到旧版同步脚本 v0.6.1，请更新到 v0.6.2');
+  assert.equal(helpers.userscriptUpdateMessage(''), '同步脚本需要更新到 v0.6.2');
 });
 
 test('shared capture skips use a compact Beijing clock message', () => {
@@ -104,9 +104,9 @@ test('bridge error responses use the same actionable status messages', () => {
     'userscriptUpdateMessage',
     `${helperSource}; return syncBridgeErrorMessage;`
   );
-  const helper = createHelper(() => '实时抓取功能当前暂未开放', (version) => `检测到旧版同步脚本 v${version}，请更新到 v0.6.0`);
+  const helper = createHelper(() => '实时抓取功能当前暂未开放', (version) => `检测到旧版同步脚本 v${version}，请更新到 v0.6.2`);
   assert.equal(helper({ errorCode: 'sync_disabled' }), '实时抓取功能当前暂未开放');
-  assert.equal(helper({ errorCode: 'script_update_required', scriptVersion: '0.5.1' }), '检测到旧版同步脚本 v0.5.1，请更新到 v0.6.0');
+  assert.equal(helper({ errorCode: 'script_update_required', scriptVersion: '0.6.1' }), '检测到旧版同步脚本 v0.6.1，请更新到 v0.6.2');
   assert.equal(helper({ error: '网络请求失败' }), '网络请求失败');
 });
 

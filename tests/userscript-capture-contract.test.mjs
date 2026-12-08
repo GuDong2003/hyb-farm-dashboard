@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
+import { normalizeSubmission } from '../worker/index.js';
 
 const source = await readFile(new URL('../web/userscripts/hyb-farm-dashboard-capture.user.js', import.meta.url), 'utf8');
 
 const SEED_IDS = [
-  'carrot', 'tomato', 'corn', 'pumpkin', 'blueberry', 'strawberry',
+  'carrot', 'tomato', 'bok_choy', 'cherry_radish', 'corn', 'lettuce', 'spinach',
+  'pumpkin', 'cucumber', 'pea', 'onion', 'garlic', 'leek', 'blueberry', 'raspberry',
+  'cherry', 'strawberry', 'peanut', 'edamame',
   'watermelon', 'mango', 'potato', 'eggplant', 'chili', 'sunflower',
   'honey_peach', 'golden_wheat', 'emerald_cabbage', 'agate_bean',
   'platinum_taro', 'dragon_fruit', 'starfruit', 'durian', 'golden_apple',
@@ -77,7 +80,7 @@ async function runDashboardBridge(fetchImpl) {
   return { response: await responsePromise, messages };
 }
 
-test('one granted refresh fetches only the current-price batch and returns 31 prices', async () => {
+test('one granted refresh captures all 44 current prices and the Worker accepts them', async () => {
   const calls = [];
   const leaseId = '00000000-0000-4000-8000-000000000001';
   const result = await runDashboardBridge(async (url, options = {}) => {
@@ -96,16 +99,24 @@ test('one granted refresh fetches only the current-price batch and returns 31 pr
     { url: 'https://cdk.hybgzs.com/api/farm/recycle/prices', method: 'GET' }
   ]);
   assert.equal(result.response.ok, true);
-  assert.equal(result.response.scriptVersion, '0.6.1');
-  assert.equal(result.response.snapshot.scriptVersion, '0.6.1');
-  assert.equal(result.response.snapshot.syncLeaseId, leaseId);
-  assert.equal(result.response.snapshot.sourceUpdatedAt, 1789224300000);
-  assert.equal(result.response.snapshot.matched, 31);
-  assert.equal(Object.keys(result.response.snapshot.prices.shop).length, 31);
-  assert.equal(result.response.snapshot.prices.shop.carrot, 1);
-  assert.equal('farmProfile' in result.response.snapshot, false);
-  assert.equal('priceTrends' in result.response.snapshot, false);
-  assert.equal('priceChangeRates' in result.response.snapshot, false);
+  const { snapshot } = result.response;
+  assert.equal(result.response.scriptVersion, '0.6.2');
+  assert.equal(snapshot.scriptVersion, '0.6.2');
+  assert.equal(snapshot.syncLeaseId, leaseId);
+  assert.equal(snapshot.sourceUpdatedAt, 1789224300000);
+  assert.equal(snapshot.matched, 44);
+  assert.equal(snapshot.totalSeeds, 44);
+  assert.deepEqual(Object.keys(snapshot.prices.shop), SEED_IDS);
+  assert.equal(snapshot.prices.shop.carrot, 1);
+  assert.equal('farmProfile' in snapshot, false);
+  assert.equal('priceTrends' in snapshot, false);
+  assert.equal('priceChangeRates' in snapshot, false);
+
+  const submission = normalizeSubmission({ snapshot }, snapshot.capturedAt);
+  assert.equal(submission.ok, true);
+  assert.equal(submission.matchedCount, 44);
+  assert.equal(submission.totalCount, 44);
+  assert.deepEqual(submission.prices, { ...snapshot.prices.shop });
 });
 
 test('a denied shared interval never contacts CDK', async () => {

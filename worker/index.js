@@ -1,10 +1,23 @@
 const SEED_IDS = [
   'carrot',
   'tomato',
+  'bok_choy',
+  'cherry_radish',
   'corn',
+  'lettuce',
+  'spinach',
   'pumpkin',
+  'cucumber',
+  'pea',
+  'onion',
+  'garlic',
+  'leek',
   'blueberry',
+  'raspberry',
+  'cherry',
   'strawberry',
+  'peanut',
+  'edamame',
   'watermelon',
   'mango',
   'potato',
@@ -35,7 +48,7 @@ const SEED_IDS = [
 const REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 const BEIJING_OFFSET_MS = 8 * 60 * MINUTE_MS;
-const REQUIRED_USERSCRIPT_VERSION = '0.6.0';
+const REQUIRED_USERSCRIPT_VERSION = '0.6.2';
 const MIN_MATCHED_PRICES = 15;
 const MAX_PRICE_USD = 1000000;
 const MAX_TREND_POINTS_PER_SERIES = 200;
@@ -1840,8 +1853,9 @@ export function buildPriceSeries(rows, seedId, threshold) {
   const events = [];
   let previous = null;
   sortedRows.forEach((row) => {
-    const capturedAt = Number(row && row.captured_at);
-    const price = Number(row && row.price);
+    if (!row || row.price == null) return;
+    const capturedAt = Number(row.captured_at);
+    const price = Number(row.price);
     if (!Number.isFinite(capturedAt) || capturedAt <= 0 || !Number.isFinite(price) || price < 0) return;
     const point = {
       submissionId: Number(row && row.id) || 0,

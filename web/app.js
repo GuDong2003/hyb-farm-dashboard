@@ -22,7 +22,7 @@
   const BRIDGE_READY = 'HYB_FARM_DASHBOARD_PRICE_BRIDGE_READY';
   const BRIDGE_REQUEST = 'HYB_FARM_DASHBOARD_PRICE_REQUEST';
   const BRIDGE_RESPONSE = 'HYB_FARM_DASHBOARD_PRICE_RESPONSE';
-  const REQUIRED_USERSCRIPT_VERSION = '0.6.0';
+  const REQUIRED_USERSCRIPT_VERSION = '0.6.2';
   const USERSCRIPT_URL = '/userscripts/hyb-farm-dashboard-capture.user.js';
   const CLOUD_DEFAULT_ENDPOINT = '/api/default-prices';
   const PRICE_TREND_ENDPOINT = '/api/price-trends?window=';
@@ -67,38 +67,57 @@
   const PRICE_CHANGE_ALERT_WINDOW = PRICE_ALERT.WINDOW;
   const CHART_TIME = window.HYBChartTime;
 
+  const SEED_ROLES = new Map([
+    ['gold', { label: '金', title: '收益型' }],
+    ['balanced', { label: '衡', title: '均衡型' }],
+    ['exp', { label: '经', title: '经验型' }]
+  ]);
+
   const SEEDS = [
-    { id: 'carrot', name: '胡萝卜', price: '477010', growthTime: 3600, harvestQuantity: 18, harvestValue: '129575', experienceValue: 1, isVipOnly: false, sortOrder: 10 },
-    { id: 'tomato', name: '番茄', price: '477010', growthTime: 3600, harvestQuantity: 32, harvestValue: '72886', experienceValue: 1, isVipOnly: false, sortOrder: 20 },
-    { id: 'corn', name: '玉米', price: '745123', growthTime: 5400, harvestQuantity: 28, harvestValue: '130118', experienceValue: 16, isVipOnly: false, sortOrder: 25 },
-    { id: 'pumpkin', name: '南瓜', price: '1022494', growthTime: 7200, harvestQuantity: 30, harvestValue: '166651', experienceValue: 3, isVipOnly: false, sortOrder: 30 },
-    { id: 'blueberry', name: '蓝莓', price: '1597207', growthTime: 10800, harvestQuantity: 32, harvestValue: '244050', experienceValue: 23, isVipOnly: false, sortOrder: 35 },
-    { id: 'strawberry', name: '草莓', price: '2191764', growthTime: 14400, harvestQuantity: 35, harvestValue: '306192', experienceValue: 4, isVipOnly: false, sortOrder: 40 },
-    { id: 'watermelon', name: '西瓜', price: '3423687', growthTime: 21600, harvestQuantity: 38, harvestValue: '440533', experienceValue: 6, isVipOnly: false, sortOrder: 45 },
-    { id: 'mango', name: '芒果', price: '4056351', growthTime: 25200, harvestQuantity: 40, harvestValue: '495842', experienceValue: 29, isVipOnly: false, sortOrder: 50 },
-    { id: 'potato', name: '土豆', price: '4698148', growthTime: 28800, harvestQuantity: 40, harvestValue: '574294', experienceValue: 8, isVipOnly: false, sortOrder: 55 },
-    { id: 'eggplant', name: '茄子', price: '6668984', growthTime: 39600, harvestQuantity: 42, harvestValue: '776386', experienceValue: 11, isVipOnly: false, sortOrder: 60 },
-    { id: 'chili', name: '辣椒', price: '8694980', growthTime: 50400, harvestQuantity: 46, harvestValue: '924226', experienceValue: 14, isVipOnly: false, sortOrder: 63 },
-    { id: 'sunflower', name: '向日葵', price: '10765186', growthTime: 61200, harvestQuantity: 50, harvestValue: '1052735', experienceValue: 16, isVipOnly: false, sortOrder: 66 },
-    { id: 'honey_peach', name: '蜜桃', price: '12166249', growthTime: 68400, harvestQuantity: 52, harvestValue: '1143986', experienceValue: 19, isVipOnly: false, sortOrder: 68 },
-    { id: 'golden_wheat', name: '黄金麦穗', price: '12872435', growthTime: 72000, harvestQuantity: 52, harvestValue: '1210389', experienceValue: 29, isVipOnly: false, sortOrder: 70 },
-    { id: 'emerald_cabbage', name: '翡翠卷心菜', price: '15731136', growthTime: 86400, harvestQuantity: 55, harvestValue: '1398508', experienceValue: 27, isVipOnly: false, sortOrder: 75 },
-    { id: 'agate_bean', name: '玛瑙豆', price: '20107640', growthTime: 108000, harvestQuantity: 60, harvestValue: '1638617', experienceValue: 25, isVipOnly: false, sortOrder: 78 },
-    { id: 'platinum_taro', name: '白金芋', price: '24573130', growthTime: 129600, harvestQuantity: 62, harvestValue: '1937922', experienceValue: 31, isVipOnly: false, sortOrder: 80 },
-    { id: 'dragon_fruit', name: '火龙果', price: '6342500', growthTime: 28800, harvestQuantity: 40, harvestValue: '775297', experienceValue: 4, isVipOnly: true, sortOrder: 100 },
-    { id: 'starfruit', name: '杨桃', price: '8107025', growthTime: 36000, harvestQuantity: 42, harvestValue: '943800', experienceValue: 13, isVipOnly: true, sortOrder: 110 },
-    { id: 'durian', name: '榴莲', price: '9907427', growthTime: 43200, harvestQuantity: 60, harvestValue: '807378', experienceValue: 19, isVipOnly: true, sortOrder: 115 },
-    { id: 'golden_apple', name: '金苹果', price: '9907427', growthTime: 43200, harvestQuantity: 30, harvestValue: '1614757', experienceValue: 15, isVipOnly: true, sortOrder: 120 },
-    { id: 'amber_pear', name: '琥珀梨', price: '12663737', growthTime: 54000, harvestQuantity: 48, harvestValue: '1289995', experienceValue: 15, isVipOnly: true, sortOrder: 122 },
-    { id: 'frost_plum', name: '霜华梅', price: '15476090', growthTime: 64800, harvestQuantity: 50, harvestValue: '1513418', experienceValue: 18, isVipOnly: true, sortOrder: 125 },
-    { id: 'blue_rose', name: '玉露蓝玫瑰', price: '21237034', growthTime: 86400, harvestQuantity: 55, harvestValue: '1887986', experienceValue: 9, isVipOnly: true, sortOrder: 130 },
-    { id: 'crystal_grape', name: '水晶葡萄', price: '27145314', growthTime: 108000, harvestQuantity: 60, harvestValue: '2212133', experienceValue: 8, isVipOnly: true, sortOrder: 135 },
-    { id: 'stardust_berry', name: '星尘莓', price: '33173725', growthTime: 129600, harvestQuantity: 62, harvestValue: '2616195', experienceValue: 26, isVipOnly: true, sortOrder: 140 },
-    { id: 'moonflower', name: '月光花', price: '45522579', growthTime: 172800, harvestQuantity: 65, harvestValue: '3424373', experienceValue: 9, isVipOnly: true, sortOrder: 145 },
-    { id: 'aurora_melon', name: '极光蜜瓜', price: '58187255', growthTime: 216000, harvestQuantity: 70, harvestValue: '4064409', experienceValue: 34, isVipOnly: true, sortOrder: 147 },
-    { id: 'rainbow_pineapple', name: '彩虹凤梨', price: '71109437', growthTime: 259200, harvestQuantity: 75, harvestValue: '4635894', experienceValue: 16, isVipOnly: true, sortOrder: 150 },
-    { id: 'sunfire_lotus', name: '赤阳莲', price: '111077891', growthTime: 388800, harvestQuantity: 85, harvestValue: '6389638', experienceValue: 40, isVipOnly: true, sortOrder: 155 },
-    { id: 'weekly_lotus', name: '七日彩莲', price: '180593330', growthTime: 604800, harvestQuantity: 100, harvestValue: '8830174', experienceValue: 40, isVipOnly: true, sortOrder: 160 }
+    { id: 'carrot', name: '胡萝卜', price: '477010', growthTime: 3600, harvestQuantity: 18, harvestValue: '129575', experienceValue: 3, isVipOnly: false, sortOrder: 100, role: 'gold' },
+    { id: 'tomato', name: '番茄', price: '477010', growthTime: 3600, harvestQuantity: 32, harvestValue: '72886', experienceValue: 2, isVipOnly: false, sortOrder: 101, role: 'gold' },
+    { id: 'bok_choy', name: '小白菜', price: '438849', growthTime: 3600, harvestQuantity: 24, harvestValue: '89407', experienceValue: 5, isVipOnly: false, sortOrder: 102, role: 'balanced' },
+    { id: 'cherry_radish', name: '樱桃萝卜', price: '381608', growthTime: 3600, harvestQuantity: 25, harvestValue: '74635', experienceValue: 8, isVipOnly: false, sortOrder: 103, role: 'exp' },
+    { id: 'corn', name: '玉米', price: '745123', growthTime: 5400, harvestQuantity: 28, harvestValue: '130118', experienceValue: 3, isVipOnly: false, sortOrder: 150, role: 'gold' },
+    { id: 'lettuce', name: '生菜', price: '685513', growthTime: 5400, harvestQuantity: 30, harvestValue: '111728', experienceValue: 6, isVipOnly: false, sortOrder: 152, role: 'balanced' },
+    { id: 'spinach', name: '菠菜', price: '596099', growthTime: 5400, harvestQuantity: 30, harvestValue: '97155', experienceValue: 10, isVipOnly: false, sortOrder: 153, role: 'exp' },
+    { id: 'pumpkin', name: '南瓜', price: '1022494', growthTime: 7200, harvestQuantity: 30, harvestValue: '166651', experienceValue: 3, isVipOnly: false, sortOrder: 200, role: 'gold' },
+    { id: 'cucumber', name: '黄瓜', price: '940694', growthTime: 7200, harvestQuantity: 30, harvestValue: '153319', experienceValue: 8, isVipOnly: false, sortOrder: 202, role: 'balanced' },
+    { id: 'pea', name: '豌豆', price: '817995', growthTime: 7200, harvestQuantity: 25, harvestValue: '159985', experienceValue: 16, isVipOnly: false, sortOrder: 203, role: 'exp' },
+    { id: 'onion', name: '洋葱', price: '1306958', growthTime: 9000, harvestQuantity: 25, harvestValue: '255617', experienceValue: 5, isVipOnly: false, sortOrder: 250, role: 'gold' },
+    { id: 'garlic', name: '大蒜', price: '1202402', growthTime: 9000, harvestQuantity: 30, harvestValue: '195973', experienceValue: 10, isVipOnly: false, sortOrder: 252, role: 'balanced' },
+    { id: 'leek', name: '韭菜', price: '1045567', growthTime: 9000, harvestQuantity: 25, harvestValue: '204493', experienceValue: 20, isVipOnly: false, sortOrder: 253, role: 'exp' },
+    { id: 'blueberry', name: '蓝莓', price: '1597207', growthTime: 10800, harvestQuantity: 32, harvestValue: '244050', experienceValue: 5, isVipOnly: false, sortOrder: 300, role: 'gold' },
+    { id: 'raspberry', name: '树莓', price: '1469430', growthTime: 10800, harvestQuantity: 30, harvestValue: '239494', experienceValue: 12, isVipOnly: false, sortOrder: 302, role: 'balanced' },
+    { id: 'cherry', name: '樱桃', price: '1277765', growthTime: 10800, harvestQuantity: 30, harvestValue: '208256', experienceValue: 20, isVipOnly: false, sortOrder: 303, role: 'exp' },
+    { id: 'strawberry', name: '草莓', price: '2191764', growthTime: 14400, harvestQuantity: 35, harvestValue: '306192', experienceValue: 6, isVipOnly: false, sortOrder: 400, role: 'gold' },
+    { id: 'peanut', name: '花生', price: '2016423', growthTime: 14400, harvestQuantity: 32, harvestValue: '308105', experienceValue: 15, isVipOnly: false, sortOrder: 402, role: 'balanced' },
+    { id: 'edamame', name: '毛豆', price: '1753411', growthTime: 14400, harvestQuantity: 32, harvestValue: '267918', experienceValue: 25, isVipOnly: false, sortOrder: 403, role: 'exp' },
+    { id: 'watermelon', name: '西瓜', price: '3423687', growthTime: 21600, harvestQuantity: 38, harvestValue: '440533', experienceValue: 6, isVipOnly: false, sortOrder: 600, role: 'gold' },
+    { id: 'mango', name: '芒果', price: '4056351', growthTime: 25200, harvestQuantity: 40, harvestValue: '495842', experienceValue: 29, isVipOnly: false, sortOrder: 700, role: 'gold' },
+    { id: 'potato', name: '土豆', price: '4698148', growthTime: 28800, harvestQuantity: 40, harvestValue: '574294', experienceValue: 8, isVipOnly: false, sortOrder: 800, role: 'gold' },
+    { id: 'eggplant', name: '茄子', price: '6668984', growthTime: 39600, harvestQuantity: 42, harvestValue: '776386', experienceValue: 11, isVipOnly: false, sortOrder: 1100, role: 'gold' },
+    { id: 'chili', name: '辣椒', price: '8694980', growthTime: 50400, harvestQuantity: 46, harvestValue: '924226', experienceValue: 14, isVipOnly: false, sortOrder: 1400, role: 'gold' },
+    { id: 'sunflower', name: '向日葵', price: '10765186', growthTime: 61200, harvestQuantity: 50, harvestValue: '1052735', experienceValue: 16, isVipOnly: false, sortOrder: 1700, role: 'gold' },
+    { id: 'honey_peach', name: '蜜桃', price: '12166249', growthTime: 68400, harvestQuantity: 52, harvestValue: '1143986', experienceValue: 19, isVipOnly: false, sortOrder: 1900, role: 'gold' },
+    { id: 'golden_wheat', name: '黄金麦穗', price: '12872435', growthTime: 72000, harvestQuantity: 52, harvestValue: '1210389', experienceValue: 29, isVipOnly: false, sortOrder: 2000, role: 'gold' },
+    { id: 'emerald_cabbage', name: '翡翠卷心菜', price: '15731136', growthTime: 86400, harvestQuantity: 55, harvestValue: '1398508', experienceValue: 27, isVipOnly: false, sortOrder: 2400, role: 'gold' },
+    { id: 'agate_bean', name: '玛瑙豆', price: '20107640', growthTime: 108000, harvestQuantity: 60, harvestValue: '1638617', experienceValue: 25, isVipOnly: false, sortOrder: 3000, role: 'gold' },
+    { id: 'platinum_taro', name: '白金芋', price: '24573130', growthTime: 129600, harvestQuantity: 62, harvestValue: '1937922', experienceValue: 31, isVipOnly: false, sortOrder: 3600, role: 'gold' },
+    { id: 'dragon_fruit', name: '火龙果', price: '6342500', growthTime: 28800, harvestQuantity: 40, harvestValue: '775297', experienceValue: 4, isVipOnly: true, sortOrder: 100800, role: 'gold' },
+    { id: 'starfruit', name: '杨桃', price: '8107025', growthTime: 36000, harvestQuantity: 42, harvestValue: '943800', experienceValue: 13, isVipOnly: true, sortOrder: 101000, role: 'gold' },
+    { id: 'durian', name: '榴莲', price: '9907427', growthTime: 43200, harvestQuantity: 60, harvestValue: '807378', experienceValue: 19, isVipOnly: true, sortOrder: 101200, role: 'gold' },
+    { id: 'golden_apple', name: '金苹果', price: '9907427', growthTime: 43200, harvestQuantity: 30, harvestValue: '1614757', experienceValue: 15, isVipOnly: true, sortOrder: 101201, role: 'gold' },
+    { id: 'amber_pear', name: '琥珀梨', price: '12663737', growthTime: 54000, harvestQuantity: 48, harvestValue: '1289995', experienceValue: 15, isVipOnly: true, sortOrder: 101500, role: 'gold' },
+    { id: 'frost_plum', name: '霜华梅', price: '15476090', growthTime: 64800, harvestQuantity: 50, harvestValue: '1513418', experienceValue: 18, isVipOnly: true, sortOrder: 101800, role: 'gold' },
+    { id: 'blue_rose', name: '玉露蓝玫瑰', price: '21237034', growthTime: 86400, harvestQuantity: 55, harvestValue: '1887986', experienceValue: 9, isVipOnly: true, sortOrder: 102400, role: 'gold' },
+    { id: 'crystal_grape', name: '水晶葡萄', price: '27145314', growthTime: 108000, harvestQuantity: 60, harvestValue: '2212133', experienceValue: 8, isVipOnly: true, sortOrder: 103000, role: 'gold' },
+    { id: 'stardust_berry', name: '星尘莓', price: '33173725', growthTime: 129600, harvestQuantity: 62, harvestValue: '2616195', experienceValue: 26, isVipOnly: true, sortOrder: 103600, role: 'gold' },
+    { id: 'moonflower', name: '月光花', price: '45522579', growthTime: 172800, harvestQuantity: 65, harvestValue: '3424373', experienceValue: 9, isVipOnly: true, sortOrder: 104800, role: 'gold' },
+    { id: 'aurora_melon', name: '极光蜜瓜', price: '58187255', growthTime: 216000, harvestQuantity: 70, harvestValue: '4064409', experienceValue: 34, isVipOnly: true, sortOrder: 106000, role: 'gold' },
+    { id: 'rainbow_pineapple', name: '彩虹凤梨', price: '71109437', growthTime: 259200, harvestQuantity: 75, harvestValue: '4635894', experienceValue: 16, isVipOnly: true, sortOrder: 107200, role: 'gold' },
+    { id: 'sunfire_lotus', name: '赤阳莲', price: '111077891', growthTime: 388800, harvestQuantity: 85, harvestValue: '6389638', experienceValue: 40, isVipOnly: true, sortOrder: 110800, role: 'gold' },
+    { id: 'weekly_lotus', name: '七日彩莲', price: '180593330', growthTime: 604800, harvestQuantity: 100, harvestValue: '8830174', experienceValue: 40, isVipOnly: true, sortOrder: 116800, role: 'gold' }
   ].map(normalizeSeed);
 
   const SEED_BY_ID = Object.fromEntries(SEEDS.map((seed) => [seed.id, seed]));
@@ -139,6 +158,7 @@
       seedPriceUsd: toUsd(seed.price),
       experienceValue: Number(seed.experienceValue) || 0,
       isVipOnly: Boolean(seed.isVipOnly),
+      role: seed.role,
       sortOrder: Number(seed.sortOrder) || 999
     };
   }
@@ -3767,9 +3787,13 @@
   }
 
   function renderRow(row, best) {
+    const role = SEED_ROLES.get(row.seed.role);
     return `
       <tr class="${row.seed.isVipOnly ? 'vip' : ''} ${best ? 'best' : ''}">
-        <td><span class="seed-vip-badge ${row.seed.isVipOnly ? 'vip' : 'normal'}">${row.seed.isVipOnly ? 'VIP' : '普通'}</span></td>
+        <td><span class="seed-type-badges">
+          <span class="seed-vip-badge ${row.seed.isVipOnly ? 'vip' : 'normal'}">${row.seed.isVipOnly ? 'VIP' : '普通'}</span>
+          ${role ? `<abbr class="seed-role-badge ${row.seed.role}" title="${role.title}">${role.label}</abbr>` : ''}
+        </span></td>
         <td><div class="crop-cell"><img class="crop-icon" src="./assets/crops/${escapeHtml(row.seed.id)}.png" alt="" loading="lazy" onerror="this.style.display='none'"/><strong class="crop-name">${escapeHtml(row.seed.name)}</strong></div></td>
         <td title="毛产量 / 卖出产量（扣 1 留种）">${formatNumber(row.stats.grossYield, 0)}/${formatNumber(row.stats.saleYield, 0)}</td>
         <td>${formatNumber(row.stats.growthHours, 2)}</td>
@@ -4420,7 +4444,7 @@
 
   function formatUsd(value) {
     const number = Number(value);
-    if (!Number.isFinite(number)) return '-';
+    if (value == null || !Number.isFinite(number)) return '-';
     return `$${formatNumber(number, 2)}`;
   }
 

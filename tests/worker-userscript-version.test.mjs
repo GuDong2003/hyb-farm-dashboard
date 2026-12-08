@@ -58,17 +58,18 @@ function createAcceptedSubmissionEnv(gate) {
   };
 }
 
-test('only v0.6.0 and newer userscripts are supported', () => {
+test('only v0.6.2 and newer userscripts are supported', () => {
   assert.equal(userscriptVersionSupported('0.5.1'), false);
-  assert.equal(userscriptVersionSupported('0.6.0'), true);
-  assert.equal(userscriptVersionSupported('0.6.1'), true);
+  assert.equal(userscriptVersionSupported('0.6.0'), false);
+  assert.equal(userscriptVersionSupported('0.6.1'), false);
+  assert.equal(userscriptVersionSupported('0.6.2'), true);
   assert.equal(userscriptVersionSupported('0.10.0'), true);
   assert.equal(userscriptVersionSupported(''), false);
   assert.equal(userscriptVersionSupported('legacy'), false);
 });
 
 test('old or missing userscript versions are rejected before D1 access', async () => {
-  for (const value of ['0.5.1', undefined]) {
+  for (const value of ['0.6.1', undefined]) {
     const body = { snapshot: snapshot(value) };
     if (value === undefined) delete body.snapshot.scriptVersion;
     let d1Reads = 0;
@@ -90,18 +91,18 @@ test('old or missing userscript versions are rejected before D1 access', async (
       ok: false,
       status: 'rejected',
       reason: 'script_update_required',
-      requiredScriptVersion: '0.6.0'
+      requiredScriptVersion: '0.6.2'
     });
     assert.equal(d1Reads, 0);
   }
 });
 
 test('supported submissions retain the userscript version in normalized data', () => {
-  const input = snapshot('0.6.0');
+  const input = snapshot('0.6.2');
   input.sourceUpdatedAt = CAPTURED_AT - 120000;
   const normalized = normalizeSubmission({ snapshot: input }, CAPTURED_AT);
   assert.equal(normalized.ok, true);
-  assert.equal(normalized.scriptVersion, '0.6.0');
+  assert.equal(normalized.scriptVersion, '0.6.2');
   assert.equal(normalized.sourceUpdatedAt, CAPTURED_AT - 120000);
 });
 
@@ -122,7 +123,7 @@ test('a D1 failure releases the active lease into the shared retry cooldown', as
       };
     }
   };
-  const input = snapshot('0.6.0');
+  const input = snapshot('0.6.2');
   input.sourceUpdatedAt = CAPTURED_AT;
   await assert.rejects(() => worker.fetch(new Request('https://farm.test/api/price-submissions', {
     method: 'POST',
@@ -157,7 +158,7 @@ test('userscript uploads require a valid lease before the existing D1 flow runs'
   const withoutLease = await worker.fetch(new Request('https://farm.test/api/price-submissions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ snapshot: snapshot('0.6.0') })
+    body: JSON.stringify({ snapshot: snapshot('0.6.2') })
   }), env);
 
   assert.equal(withoutLease.status, 400);
@@ -166,7 +167,7 @@ test('userscript uploads require a valid lease before the existing D1 flow runs'
 
 test('accepted cloud snapshots preserve the upstream source refresh timestamp', async () => {
   const sourceUpdatedAt = CAPTURED_AT - 90 * 1000;
-  const input = snapshot('0.6.0');
+  const input = snapshot('0.6.2');
   input.sourceUpdatedAt = sourceUpdatedAt;
   const gate = {
     idFromName() { return 'price-sync-gate:global'; },

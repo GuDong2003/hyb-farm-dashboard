@@ -84,6 +84,32 @@ test('price-series reads only the requested crop/window and caches each query in
   assert.ok(cache.entries.has('https://cache.test/api/price-series?seedId=corn&window=7d'));
 });
 
+test('price-series skips snapshots that have no price for a newly added crop', async () => {
+  const rows = [
+    { id: 1, captured_at: LATEST_AT - 2 * HOUR, source: 'old', price: null },
+    { id: 2, captured_at: LATEST_AT - HOUR, source: 'new', price: 0 },
+    { id: 3, captured_at: LATEST_AT, source: 'new', price: 12 }
+  ];
+  const env = {
+    PRICE_DB: {
+      prepare(sql) {
+        assert.match(sql, /json_extract\(prices_json, '\$\.cherry_radish'\)/);
+        return { bind: () => ({ all: async () => ({ results: rows }) }) };
+      }
+    }
+  };
+
+  const response = await worker.fetch(new Request('https://cache.test/api/price-series?seedId=cherry_radish&window=7d'), env);
+
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.totalSnapshots, 2);
+  assert.deepEqual(body.series, [{ seedId: 'cherry_radish', points: [
+    { submissionId: 2, source: 'new', capturedAt: LATEST_AT - HOUR, price: 0 },
+    { submissionId: 3, source: 'new', capturedAt: LATEST_AT, price: 12 }
+  ] }]);
+});
+
 test('price-series rejects unknown crops and windows before touching D1', async () => {
   let reads = 0;
   const env = {

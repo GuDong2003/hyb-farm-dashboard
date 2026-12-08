@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HYB Farm Dashboard 价格同步
 // @namespace    https://hyb.gudong226.com/
-// @version      0.6.1
+// @version      0.6.2
 // @description  为 HYB Farm Dashboard 协作同步当前交易所价格。
 // @updateURL    https://hyb.gudong226.com/userscripts/hyb-farm-dashboard-capture.user.js
 // @downloadURL  https://hyb.gudong226.com/userscripts/hyb-farm-dashboard-capture.user.js
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.6.1';
+  const SCRIPT_VERSION = '0.6.2';
   const DASHBOARD_URL = 'https://hyb.gudong226.com/';
   const DASHBOARD_ORIGINS = new Set([
     'https://hyb.gudong.ccwu.cc',
@@ -33,10 +33,23 @@
   const SEED_IDS = new Set([
     'carrot',
     'tomato',
+    'bok_choy',
+    'cherry_radish',
     'corn',
+    'lettuce',
+    'spinach',
     'pumpkin',
+    'cucumber',
+    'pea',
+    'onion',
+    'garlic',
+    'leek',
     'blueberry',
+    'raspberry',
+    'cherry',
     'strawberry',
+    'peanut',
+    'edamame',
     'watermelon',
     'mango',
     'potato',

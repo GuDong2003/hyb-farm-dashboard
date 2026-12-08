@@ -33,7 +33,7 @@ function createGateNamespace(entries = {}) {
   };
 }
 
-function gateRequest(body, version = '0.6.0') {
+function gateRequest(body, version = '0.6.2') {
   return new Request('https://farm.test/api/price-sync-gate', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -182,7 +182,7 @@ test('a completed upload aligns the next capture to the next fixed Beijing minut
 
 test('old scripts and missing gate bindings fail before any source work can be granted', async () => {
   let namespaceCalls = 0;
-  const oldResponse = await worker.fetch(gateRequest({ action: 'acquire' }, '0.5.1'), {
+  const oldResponse = await worker.fetch(gateRequest({ action: 'acquire' }, '0.6.1'), {
     LATEST_KV: enabledKv(),
     PRICE_SYNC_GATE: {
       idFromName() { namespaceCalls += 1; return 'unused'; },
@@ -193,7 +193,7 @@ test('old scripts and missing gate bindings fail before any source work can be g
   assert.deepEqual(await oldResponse.json(), {
     ok: false,
     error: 'script_update_required',
-    requiredScriptVersion: '0.6.0'
+    requiredScriptVersion: '0.6.2'
   });
   assert.equal(namespaceCalls, 0);
 

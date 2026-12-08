@@ -58,7 +58,7 @@ function gateRequest(body) {
   return new Request('https://farm.test/api/price-sync-gate', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ scriptVersion: '0.6.0', ...body })
+    body: JSON.stringify({ scriptVersion: '0.6.2', ...body })
   });
 }
 
@@ -149,7 +149,7 @@ test('disabled upload rejects before any D1 prepare call', async () => {
   const response = await worker.fetch(new Request('https://farm.test/api/price-submissions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ snapshot: { scriptVersion: '0.6.0' } })
+    body: JSON.stringify({ snapshot: { scriptVersion: '0.6.2' } })
   }), {
     LATEST_KV: { async get() { return { siteEnabled: true, priceCaptureEnabled: true, cloudUploadEnabled: false }; } },
     PRICE_DB: { prepare() { d1Reads += 1; throw new Error('must not read D1'); } }

@@ -481,7 +481,7 @@ th:nth-child(5), td:nth-child(5),
 th:nth-child(7), td:nth-child(7),
 th:nth-child(12), td:nth-child(12) { text-align: center; }
 th:nth-child(2), td:nth-child(2) { text-align: left; }
-th:nth-child(1), td:nth-child(1) { width: 48px; }
+th:nth-child(1), td:nth-child(1) { width: 64px; }
 th:nth-child(2), td:nth-child(2) { width: 136px; }
 th:nth-child(3), td:nth-child(3) { width: 84px; }
 th:nth-child(3) { white-space: nowrap; }
@@ -512,9 +512,10 @@ tr:hover td { background: var(--row-hover); }
 .crop-trend-trigger:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 .crop-trend-trigger-icon { flex: none; width: 16px; height: 16px; color: currentColor; }
 .crop-trend-trigger-icon path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.seed-vip-badge {
+.seed-type-badges { display: inline-flex; align-items: center; gap: 4px; }
+.seed-vip-badge,
+.seed-role-badge {
   display: inline-block;
-  min-width: 28px;
   padding: 1px 3px;
   border-radius: 999px;
   border: 1px solid var(--line-soft);
@@ -524,8 +525,17 @@ tr:hover td { background: var(--row-hover); }
   text-align: center;
   white-space: nowrap;
 }
+.seed-vip-badge { min-width: 28px; }
 .seed-vip-badge.vip { color: var(--badge-vip-text); background: var(--badge-vip-bg); border-color: var(--badge-vip-border); }
 .seed-vip-badge.normal { color: var(--badge-normal-text); background: var(--badge-normal-bg); border-color: var(--badge-normal-border); }
+.seed-role-badge { min-width: 18px; text-decoration: none; }
+.seed-role-badge.gold { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+.seed-role-badge.balanced { color: var(--blue-strong); background: var(--blue-soft); border-color: var(--blue); }
+.seed-role-badge.exp {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--green) 42%, var(--line));
+}
 .blue { color: var(--blue); font-weight: 850; }
 .green { color: var(--green); font-weight: 800; }
 .red { color: var(--red); font-weight: 800; }
