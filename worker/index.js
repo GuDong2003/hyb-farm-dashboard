@@ -1,8 +1,15 @@
 import {
   CROP_ID_PATTERN, CROP_SYNC_SCRIPT_VERSION, CropSyncGate, isPublishedCropId, readCropCatalog, readCropImage
 } from './crop-sync.js';
+import {
+  HistoryAccessGuard, historyCacheKey, turnstileSiteKey, verifyHistoryAccess, verifyTurnstile, withHistoryRead,
+  withPublicPriceReadBudget
+} from './history-access.js';
+import {
+  SERIES_DETAIL_MS, historyCursor, queryHistoryPage, queryHistorySeries, seriesDetailBlock, seriesUsesAggregate
+} from './history-data.js';
 
-export { CropSyncGate };
+export { CropSyncGate, HistoryAccessGuard };
 
 const SEED_IDS = [
   'carrot',
@@ -62,6 +69,11 @@ const FUTURE_TOLERANCE_MS = 10 * 60 * 1000;
 const DEFAULT_PRICE_CHANGE_THRESHOLD = 20;
 const PUBLIC_DEFAULT_CACHE_CONTROL = 'public, max-age=0, s-maxage=600, stale-while-revalidate=60';
 const PUBLIC_HISTORY_CACHE_CONTROL = 'public, max-age=0, s-maxage=3600, stale-while-revalidate=300';
+const PUBLIC_PRICE_LAST_GOOD_SECONDS = 86_400;
+const PUBLIC_PRICE_RECOVERY_RECENT_ROWS = 2_000;
+const PUBLIC_PRICE_RECOVERY_COUNT_ROWS = 7_500;
+// Reserve for both capped scans, including the one extra row used to detect truncation.
+const PUBLIC_PRICE_RECOVERY_COST = 10_000;
 const VISITOR_USAGE_CACHE_CONTROL = 'no-store';
 const PRICE_TREND_WINDOWS = Object.freeze({
   '1h': 60 * 60 * 1000,
@@ -127,7 +139,7 @@ export const DEFAULT_SITE_CONFIG = Object.freeze({
 });
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/default-prices' && request.method === 'GET') {
@@ -135,11 +147,15 @@ export default {
     }
 
     if (url.pathname === '/api/price-history' && request.method === 'GET') {
-      return getPriceHistory(request, env);
+      return getPriceHistory(request, env, ctx);
     }
 
     if (url.pathname === '/api/price-series' && request.method === 'GET') {
-      return getPriceSeries(request, env);
+      return getPriceSeries(request, env, ctx);
+    }
+
+    if (url.pathname === '/api/history/verify' && request.method === 'POST') {
+      return verifyHistoryAccess(request, env);
     }
 
     if (url.pathname === '/api/price-trends' && request.method === 'GET') {
@@ -155,7 +171,7 @@ export default {
     }
 
     if (url.pathname === '/api/site-config' && request.method === 'GET') {
-      return getSiteConfig(env);
+      return getSiteConfig(request, env);
     }
 
     if (url.pathname === '/api/admin/config' && request.method === 'POST') {
@@ -218,6 +234,10 @@ async function loginAdmin(request, env) {
   } catch (_) {
     return adminAuthFailureResponse(401, 'admin_login_failed');
   }
+  if (env.TURNSTILE_SITE_KEY || env.TURNSTILE_SECRET_KEY) {
+    const failure = await verifyTurnstile(request, env, body?.turnstileToken, 'admin_login');
+    if (failure) return failure;
+  }
   const password = String(body && body.password != null ? body.password : '').trim();
   const stub = adminAuthStub(env);
   if (!stub) return jsonResponse({ ok: false, error: 'admin_auth_unavailable' }, 503, { 'cache-control': 'no-store' });
@@ -272,8 +292,11 @@ async function getAdminSession(request, env) {
   }
 }
 
-async function getSiteConfig(env) {
-  return jsonResponse({ ok: true, config: await loadSiteConfig(env) }, 200, { 'cache-control': 'no-store' });
+async function getSiteConfig(request, env) {
+  const siteKey = turnstileSiteKey(request, env);
+  return jsonResponse({
+    ok: true, config: await loadSiteConfig(env), ...(siteKey ? { turnstile: { siteKey } } : {})
+  }, 200, { 'cache-control': 'no-store' });
 }
 
 async function updateAdminConfig(request, env) {
@@ -474,10 +497,15 @@ function adminAuthFailureResponse(status, error) {
 async function getDefaultPrices(request, env) {
   return withPublicCache(request, async () => {
     const snapshot = await loadLatestSnapshot(env);
+    if (snapshot === undefined) {
+      return jsonResponse({ ok: false, error: 'price_snapshot_unavailable', retryable: true }, 503, {
+        'cache-control': 'no-store', 'retry-after': '60'
+      });
+    }
     return jsonResponse({ ok: true, snapshot }, 200, {
-      'cache-control': PUBLIC_DEFAULT_CACHE_CONTROL
+      'cache-control': snapshot ? PUBLIC_DEFAULT_CACHE_CONTROL : 'no-store'
     });
-  });
+  }, { keepLastGood: true });
 }
 
 async function getPriceTrends(request, env) {
@@ -486,7 +514,7 @@ async function getPriceTrends(request, env) {
   if (!windowValue) return jsonResponse({ ok: false, error: 'invalid_window' }, 400, { 'cache-control': 'no-store' });
 
   return withPublicCache(request, async () => {
-    const snapshot = await loadLatestSnapshot(env);
+    const snapshot = await loadLatestSnapshot(env, windowValue);
     if (!hasPriceTrendWindow(snapshot, windowValue)) {
       return jsonResponse({
         ok: false,
@@ -508,7 +536,7 @@ async function getPriceTrends(request, env) {
     }, 200, {
       'cache-control': priceTrendCacheControl(windowValue)
     });
-  });
+  }, { keepLastGood: true });
 }
 
 function hasPriceTrendWindow(snapshot, windowValue) {
@@ -1241,57 +1269,64 @@ function normalizePriceSyncTimestamp(value, futureLimit) {
   return timestamp;
 }
 
-async function getPriceHistory(request, env) {
-  return withPublicCache(request, async () => {
-    assertDatabase(env);
-    const url = new URL(request.url);
-    const threshold = normalizeChangeThreshold(url.searchParams.get('threshold'));
-    const rows = await env.PRICE_DB.prepare(`
-      SELECT id, submitted_at, accepted_at, captured_at, source, prices_json
-      FROM price_submissions
-      WHERE accepted = 1
-      ORDER BY captured_at ASC, id ASC
-    `).all();
-    const result = buildPriceChangeHistory((rows && rows.results) || [], threshold);
-    return jsonResponse({
-      ok: true,
-      threshold,
-      totalSnapshots: result.totalSnapshots,
-      eventCount: result.eventCount,
-      groups: result.groups,
-      series: result.series
-    }, 200, {
-      'cache-control': PUBLIC_HISTORY_CACHE_CONTROL
-    });
+async function getPriceHistory(request, env, ctx) {
+  const raw = new URL(request.url).searchParams.get('before');
+  const cursor = historyCursor(raw);
+  if (raw != null && !cursor) return jsonResponse({ ok: false, error: 'invalid_cursor' }, 400, { 'cache-control': 'no-store' });
+  const url = new URL('/api/price-history', request.url);
+  if (cursor) url.searchParams.set('before', `${cursor.capturedAt}.${cursor.id}`);
+  return withHistoryRead(request, env, {
+    url, ctx, cost: 160, lifetime: cursor ? 3600 : 600,
+    async load(reportRows) {
+      assertDatabase(env);
+      const page = await queryHistoryPage(env.PRICE_DB, cursor);
+      reportRows(page.rowsRead);
+      return jsonResponse({
+        ok: true, nextCursor: page.nextCursor,
+        snapshots: page.rows.map(row => ({ capturedAt: Number(row.captured_at), prices: safeJsonObject(row.prices_json) }))
+      });
+    }
   });
 }
 
-async function getPriceSeries(request, env) {
-  const url = new URL(request.url);
-  const seedId = String(url.searchParams.get('seedId') || '').trim();
-  const windowValue = normalizePriceSeriesWindow(url.searchParams.get('window'));
+async function getPriceSeries(request, env, ctx) {
+  const params = new URL(request.url).searchParams;
+  const seedId = String(params.get('seedId') || '').trim();
+  const windowValue = normalizePriceSeriesWindow(params.get('window'));
+  const knownSeed = SEED_IDS.includes(seedId);
   const invalidSeed = () => jsonResponse({ ok: false, error: 'invalid_seed_id' }, 400, { 'cache-control': 'no-store' });
-  if (!CROP_ID_PATTERN.test(seedId)) return invalidSeed();
+  if (!CROP_ID_PATTERN.test(seedId) || (!knownSeed && !env.CROP_SYNC_GATE)) return invalidSeed();
   if (!windowValue) return jsonResponse({ ok: false, error: 'invalid_window' }, 400, { 'cache-control': 'no-store' });
 
-  return withPublicCache(request, async () => {
-    if (!SEED_IDS.includes(seedId) && !await isPublishedCropId(env, seedId)) return invalidSeed();
-    assertDatabase(env);
-    const threshold = normalizeChangeThreshold(url.searchParams.get('threshold'));
-    const rows = await queryPriceSeriesRows(env, seedId, windowValue);
-    const result = buildPriceSeries(rows, seedId, threshold);
-    return jsonResponse({
-      ok: true,
-      seedId,
-      window: windowValue,
-      threshold,
-      totalSnapshots: result.totalSnapshots,
-      eventCount: result.eventCount,
-      groups: result.groups,
-      series: result.series
-    }, 200, {
-      'cache-control': priceSeriesCacheControl(windowValue)
-    });
+  const rawBlock = params.get('block');
+  const block = seriesDetailBlock(rawBlock);
+  if (rawBlock != null && (block == null || windowValue !== '7d')) {
+    return jsonResponse({ ok: false, error: 'invalid_series_block' }, 400, { 'cache-control': 'no-store' });
+  }
+  const windowMs = PRICE_SERIES_WINDOWS[windowValue];
+  const aggregate = seriesUsesAggregate(windowMs, block);
+  const url = new URL('/api/price-series', request.url);
+  url.searchParams.set('seedId', seedId);
+  url.searchParams.set('window', windowValue);
+  if (block != null) url.searchParams.set('block', String(block));
+  return withHistoryRead(request, env, {
+    url, ctx, cost: aggregate ? 3000 : 1200, lifetime: block != null || aggregate ? 3600 : 600,
+    async load(reportRows) {
+      if (!knownSeed && !await isPublishedCropId(env, seedId)) {
+        reportRows(1);
+        return invalidSeed();
+      }
+      assertDatabase(env);
+      const { rows, rowsRead } = await queryHistorySeries(env.PRICE_DB, seedId, windowMs, block);
+      if (rowsRead != null) reportRows(rowsRead + (knownSeed ? 0 : 1));
+      const threshold = DEFAULT_PRICE_CHANGE_THRESHOLD;
+      const result = buildPriceSeries(rows, seedId, threshold);
+      if (aggregate) {
+        result.eventCount = 0;
+        result.groups = [];
+      }
+      return jsonResponse({ ok: true, seedId, window: windowValue, block, threshold, aggregate, ...result });
+    }
   });
 }
 
@@ -1728,57 +1763,41 @@ function snapshotFromDefaultRow(row) {
   return snapshot;
 }
 
-async function loadLatestSnapshot(env) {
+async function loadLatestSnapshot(env, windowValue) {
   const published = await readPublishedSnapshot(env);
+  if (!env.PRICE_DB) return published || undefined;
+  const publishedAt = Number(published?.defaultUpdatedAt || published?.capturedAt) || 0;
+  const checkLatest = !published || Date.now() - publishedAt >= 2 * REFRESH_INTERVAL_MS;
+  const usable = windowValue ? hasPriceTrendWindow(published, windowValue) : hasCompletePriceTrendWindows(published);
+  if (usable && !checkLatest) return published;
+
   let row = null;
-  if (published && env.CROP_SYNC_GATE && env.PRICE_DB) {
-    try {
-      row = await env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1 AND captured_at > ?')
-        .bind(published.capturedAt).first();
-    } catch (_) {
-      // Keep serving the published price when D1 is temporarily unavailable.
-    }
+  if (checkLatest) {
+    row = await withPublicPriceReadBudget(env, 1, async reportRows => {
+      const statement = published
+        ? env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1 AND captured_at > ?')
+          .bind(Number(published.capturedAt) || 0)
+        : env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1');
+      const result = await statement.first();
+      reportRows(1);
+      return result;
+    });
+    if (row === undefined) return published || undefined;
   }
-  if (published && !row) {
-    await hydratePublishedSnapshotWindows(env, published);
-    return published;
-  }
+  if (!row && (!published || usable)) return published;
 
-  assertDatabase(env);
-  row ||= await env.PRICE_DB.prepare('SELECT * FROM default_prices WHERE id = 1').first();
-  if (!row) return null;
-
-  const snapshot = snapshotFromDefaultRow(row);
-  let windowRows = null;
-  try {
-    windowRows = await queryPriceRowsForWindows(env, snapshot.capturedAt);
-    applyHistorySnapshotCount(snapshot, windowRows);
-    snapshot.priceChangeWindows = buildPriceChangeWindows(windowRows, snapshot);
-  } catch (_) {
-    // The current price snapshot remains usable if trend hydration is unavailable.
-  }
-  try {
-    await hydrateSnapshotTrends(env, snapshot, windowRows);
-  } catch (_) {
-    // The current price snapshot remains usable if full trend hydration is unavailable.
-  }
-  await publishLatestSnapshot(env, snapshot);
-  return snapshot;
-}
-
-async function hydratePublishedSnapshotWindows(env, snapshot) {
-  const complete = hasCompletePriceTrendWindows(snapshot);
-  if (complete) return false;
-
-  try {
-    const rows = await queryPriceRowsForWindows(env, snapshot.capturedAt);
+  const snapshot = row ? snapshotFromDefaultRow(row) : { ...published };
+  const recovered = await withPublicPriceReadBudget(env, PUBLIC_PRICE_RECOVERY_COST, async reportRows => {
+    const rows = await queryPriceRowsForWindows(env, snapshot.capturedAt, { bounded: true });
+    reportRows(rows.rowsRead);
+    if (rows.length > PUBLIC_PRICE_RECOVERY_RECENT_ROWS) return false;
+    applyHistorySnapshotCount(snapshot, rows);
     snapshot.priceChangeWindows = buildPriceChangeWindows(rows, snapshot);
-    await publishLatestSnapshot(env, snapshot);
+    if (row) await hydrateSnapshotTrends(env, snapshot, rows);
     return true;
-  } catch (_) {
-    // A legacy KV snapshot remains usable when D1 is temporarily unavailable.
-    return false;
-  }
+  });
+  if (row || recovered) await publishLatestSnapshot(env, snapshot);
+  return snapshot;
 }
 
 async function readPublishedSnapshot(env) {
@@ -1932,55 +1951,33 @@ function priceTrendCacheControl(windowValue) {
     : PUBLIC_HISTORY_CACHE_CONTROL;
 }
 
-function priceSeriesCacheControl(windowValue) {
-  const windowMs = PRICE_SERIES_WINDOWS[windowValue];
-  return windowMs > 0 && windowMs <= PRICE_SERIES_WINDOWS['24h']
-    ? PUBLIC_DEFAULT_CACHE_CONTROL
-    : PUBLIC_HISTORY_CACHE_CONTROL;
-}
-
-async function queryPriceRowsForWindows(env, capturedAt) {
+async function queryPriceRowsForWindows(env, capturedAt, { bounded = false } = {}) {
   assertDatabase(env);
   const latestAt = Number(capturedAt) || Date.now();
   const oldestAt = latestAt - Math.max(...Object.values(PRICE_TREND_WINDOWS)) - REFRESH_INTERVAL_MS;
+  const table = bounded ? 'price_submissions INDEXED BY idx_price_history_cursor' : 'price_submissions';
+  const countedHistory = bounded
+    ? `(SELECT 1 FROM ${table} WHERE accepted = 1 LIMIT ${PUBLIC_PRICE_RECOVERY_COUNT_ROWS + 1})`
+    : 'price_submissions WHERE accepted = 1';
   const result = await env.PRICE_DB.prepare(`
     WITH history_totals AS (
       SELECT COUNT(*) AS snapshot_count
-      FROM price_submissions
-      WHERE accepted = 1
+      FROM ${countedHistory}
     )
     SELECT captured_at, prices_json
       , (SELECT snapshot_count FROM history_totals) AS history_snapshot_count
-    FROM price_submissions
+    FROM ${table}
     WHERE accepted = 1 AND captured_at >= ?
     ORDER BY captured_at ASC, id ASC
+    ${bounded ? `LIMIT ${PUBLIC_PRICE_RECOVERY_RECENT_ROWS + 1}` : ''}
   `).bind(oldestAt).all();
   const rows = (result && result.results) || [];
   const historySnapshotCount = normalizeHistorySnapshotCount(rows[0] && rows[0].history_snapshot_count);
-  if (historySnapshotCount !== null) rows.historySnapshotCount = historySnapshotCount;
+  if (historySnapshotCount !== null && (!bounded || historySnapshotCount <= PUBLIC_PRICE_RECOVERY_COUNT_ROWS)) {
+    rows.historySnapshotCount = historySnapshotCount;
+  }
+  if (bounded) rows.rowsRead = result?.meta?.rows_read;
   return rows;
-}
-
-async function queryPriceSeriesRows(env, seedId, windowValue) {
-  assertDatabase(env);
-  const windowMs = PRICE_SERIES_WINDOWS[windowValue];
-  const lookbackMs = windowMs > 0 ? windowMs + REFRESH_INTERVAL_MS : 0;
-  const pricePath = `$.${seedId}`;
-  const result = await env.PRICE_DB.prepare(`
-    WITH latest AS (
-      SELECT COALESCE(MAX(captured_at), 0) AS latest_at
-      FROM price_submissions
-      WHERE accepted = 1
-    )
-    SELECT id, submitted_at, accepted_at, captured_at, source,
-      json_extract(prices_json, '${pricePath}') AS price
-    FROM price_submissions
-    CROSS JOIN latest
-    WHERE accepted = 1
-      AND (? = 0 OR captured_at >= latest.latest_at - ?)
-    ORDER BY captured_at ASC, id ASC
-  `).bind(windowMs, lookbackMs).all();
-  return (result && result.results) || [];
 }
 
 export function buildPriceSeries(rows, seedId, threshold) {
@@ -2179,70 +2176,6 @@ function bucketMapToSeries(bucketMap) {
     .slice(-MAX_TREND_POINTS_PER_SERIES);
 }
 
-function normalizeChangeThreshold(value) {
-  const threshold = Number(value);
-  if (Number.isFinite(threshold) && threshold > 0 && threshold <= 1000) return threshold;
-  return DEFAULT_PRICE_CHANGE_THRESHOLD;
-}
-
-function buildPriceChangeHistory(rows, threshold) {
-  const previousBySeed = Object.create(null);
-  const eventsBySeed = Object.create(null);
-  const seriesBySeed = Object.create(null);
-  let totalSnapshots = 0;
-  for (const row of rows) {
-    const capturedAt = Number(row.captured_at);
-    if (!Number.isFinite(capturedAt) || capturedAt <= 0) continue;
-    const prices = safeJsonObject(row.prices_json);
-    if (!Object.keys(prices).length) continue;
-    totalSnapshots += 1;
-    for (const [seedId, value] of Object.entries(prices)) {
-      if (value == null) continue;
-      const currentPrice = Number(value);
-      if (!Number.isFinite(currentPrice) || currentPrice < 0) continue;
-      const points = seriesBySeed[seedId] || (seriesBySeed[seedId] = []);
-      points.push({
-        submissionId: Number(row.id) || 0,
-        source: String(row.source || ''),
-        capturedAt,
-        price: Number(currentPrice.toFixed(5))
-      });
-
-      const previous = previousBySeed[seedId];
-      if (previous && previous.price > 0) {
-        const changeRate = ((currentPrice - previous.price) / previous.price) * 100;
-        if (Number.isFinite(changeRate) && Math.abs(changeRate) >= threshold) {
-          const events = eventsBySeed[seedId] || (eventsBySeed[seedId] = []);
-          events.push({
-            submissionId: Number(row.id) || 0,
-            source: String(row.source || ''),
-            capturedAt,
-            acceptedAt: Number(row.accepted_at) || 0,
-            previousCapturedAt: previous.capturedAt,
-            previousPrice: Number(previous.price.toFixed(5)),
-            currentPrice: Number(currentPrice.toFixed(5)),
-            changeRate: Number(changeRate.toFixed(6))
-          });
-        }
-      }
-      previousBySeed[seedId] = { price: currentPrice, capturedAt };
-    }
-  }
-
-  let eventCount = 0;
-  const ids = [...new Set([...SEED_IDS, ...Object.keys(seriesBySeed)])];
-  const groups = ids.map((seedId) => {
-    const events = (eventsBySeed[seedId] || []).slice().sort((a, b) => b.capturedAt - a.capturedAt);
-    eventCount += events.length;
-    return { seedId, events };
-  }).filter((group) => group.events.length);
-  const series = ids.map((seedId) => ({
-    seedId,
-    points: (seriesBySeed[seedId] || []).slice().sort((a, b) => a.capturedAt - b.capturedAt)
-  })).filter((item) => item.points.length);
-  return { totalSnapshots, eventCount, groups, series };
-}
-
 function safeJsonObject(value) {
   try {
     const parsed = JSON.parse(value || '{}');
@@ -2265,17 +2198,23 @@ function publicCacheBypassRequested(request) {
   return /(?:^|,)\s*(?:no-cache|no-store)\b/i.test(cacheControl);
 }
 
-function publicCacheKey(request) {
+function publicCacheKey(request, lastGood = false) {
   const url = new URL(request.url);
   url.hash = '';
-  if (url.pathname === '/api/price-trends') url.searchParams.set('_cache', PRICE_TREND_CACHE_VERSION);
+  if (url.pathname === '/api/default-prices') url.search = '';
+  if (url.pathname === '/api/price-trends') {
+    const windowValue = normalizeTrendWindow(url.searchParams.get('window'));
+    url.search = new URLSearchParams({ window: windowValue, _cache: PRICE_TREND_CACHE_VERSION });
+  }
+  if (lastGood) url.searchParams.set('_hyb_price_backup', '1');
   return new Request(url.toString(), { method: 'GET' });
 }
 
-async function withPublicCache(request, loader) {
+async function withPublicCache(request, loader, { keepLastGood = false } = {}) {
   const cache = publicCacheStorage();
   const bypass = publicCacheBypassRequested(request);
   const key = publicCacheKey(request);
+  const lastGoodKey = keepLastGood && publicCacheKey(request, true);
   if (cache && !bypass) {
     try {
       const cached = await cache.match(key);
@@ -2286,11 +2225,26 @@ async function withPublicCache(request, loader) {
   }
 
   const response = await loader();
-  if (cache && !bypass && response && response.ok) {
+  if (!cache) return response;
+  const cacheable = response.ok && response.headers.get('cache-control') !== 'no-store';
+  if (!cacheable && lastGoodKey) {
+    const cached = await cache.match(lastGoodKey).catch(() => null);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      headers.set('cache-control', 'no-store');
+      return new Response(cached.body, { status: cached.status, headers });
+    }
+  }
+  if (cacheable && (!bypass || lastGoodKey)) {
     try {
       await cache.put(key, response.clone());
+      if (lastGoodKey) {
+        const headers = new Headers(response.headers);
+        headers.set('cache-control', `public, max-age=${PUBLIC_PRICE_LAST_GOOD_SECONDS}`);
+        await cache.put(lastGoodKey, new Response(response.clone().body, { status: response.status, headers }));
+      }
     } catch (_) {
-      // Cache writes are best effort; return the fresh D1 response regardless.
+      // Serve the current snapshot even when a cache write fails.
     }
   }
   return response;
@@ -2300,15 +2254,20 @@ async function purgePriceResponseCaches(request, seedIds = []) {
   const cache = publicCacheStorage();
   if (!cache) return;
   const origin = new URL(request.url).origin;
+  const crops = new Set([...SEED_IDS, ...seedIds]);
+  const currentDetailBlock = Math.floor(Date.now() / SERIES_DETAIL_MS) * SERIES_DETAIL_MS;
   const keys = [
     new Request(`${origin}/api/default-prices`, { method: 'GET' }),
-    new Request(`${origin}/api/price-history?threshold=${DEFAULT_PRICE_CHANGE_THRESHOLD}`, { method: 'GET' }),
+    historyCacheKey(`${origin}/api/price-history`),
     ...PRICE_TREND_WINDOW_VALUES.map((windowValue) => publicCacheKey(
       new Request(`${origin}/api/price-trends?window=${windowValue}`, { method: 'GET' })
     )),
-    ...[...new Set([...SEED_IDS, ...seedIds])].flatMap((seedId) => PRICE_SERIES_WINDOW_VALUES.map((windowValue) => (
-      new Request(`${origin}/api/price-series?seedId=${encodeURIComponent(seedId)}&window=${encodeURIComponent(windowValue)}`, { method: 'GET' })
-    )))
+    ...[...crops].flatMap((seedId) => PRICE_SERIES_WINDOW_VALUES.map((windowValue) => (
+      historyCacheKey(`${origin}/api/price-series?seedId=${encodeURIComponent(seedId)}&window=${encodeURIComponent(windowValue)}`)
+    ))),
+    ...[...crops].map(seedId => historyCacheKey(
+      `${origin}/api/price-series?seedId=${encodeURIComponent(seedId)}&window=7d&block=${currentDetailBlock}`
+    ))
   ];
   await Promise.allSettled(keys.map((key) => cache.delete(key)));
 }

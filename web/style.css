@@ -583,6 +583,12 @@ tr:hover td { background: var(--row-hover); }
 .history-section-title { display: grid; gap: 4px; min-width: 0; }
 .history-empty, .history-error { padding: 12px; border: 1px solid var(--line-soft); border-radius: 8px; color: var(--muted); background: var(--formula-bg); }
 .history-error { color: var(--warn-text); border-color: var(--warn-border); background: var(--warn-bg); }
+.history-error .btn { margin-left: 8px; }
+.history-cache-note { padding: 6px 0; color: var(--muted); font-size: 13px; }
+.verification-slot { padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--formula-bg); }
+.verification-slot[hidden] { display: none; }
+.verification-slot p { margin: 0; color: var(--muted); font-size: 13px; }
+.verification-slot iframe { max-width: 100%; }
 .history-showing { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .history-snapshot-list { display: grid; gap: 8px; }
 .history-snapshot { overflow: hidden; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
@@ -636,7 +642,7 @@ tr:hover td { background: var(--row-hover); }
 .history-chart-toggle { flex: none; height: 26px; padding: 0 9px; border: 1px solid var(--control-border); border-radius: 6px; color: var(--muted); background: var(--control-bg); cursor: pointer; font-size: 12px; }
 .history-chart-toggle:hover, .history-chart-toggle:focus-visible { color: var(--text); background: var(--control-hover); }
 .history-chart-toggle.active { color: var(--blue); border-color: var(--blue); background: var(--blue-soft); font-weight: 800; }
-.history-line-chart-layout { display: grid; grid-template-columns: 86px minmax(0, 1fr); width: 100%; min-height: 0; overflow: hidden; }
+.history-line-chart-layout { position: relative; display: grid; grid-template-columns: 86px minmax(0, 1fr); width: 100%; min-height: 0; overflow: hidden; }
 .history-line-y-axis, .history-line-chart { display: block; width: 100%; height: 100%; min-height: 228px; }
 .history-line-y-axis { position: relative; z-index: 2; overflow: hidden; background: var(--formula-bg); }
 .history-line-y-label { position: absolute; right: 8px; transform: translateY(-50%); color: var(--muted); font-size: 11px; line-height: 1; white-space: nowrap; }
@@ -709,11 +715,37 @@ tr:hover td { background: var(--row-hover); }
 .crop-trend-modal-icon { flex: none; width: 42px; height: 42px; object-fit: contain; }
 .crop-trend-close { flex: none; width: 34px; height: 34px; padding: 0; border: 1px solid var(--line-soft); border-radius: 7px; color: var(--muted); background: var(--formula-bg); cursor: pointer; font-size: 24px; line-height: 1; }
 .crop-trend-close:hover, .crop-trend-close:focus-visible { color: var(--text); border-color: var(--control-border); background: var(--control-hover); }
-.crop-trend-modal-body { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; overflow: auto; padding: 14px; }
+.crop-trend-modal-body { display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; overflow: auto; padding: 14px; }
+.crop-trend-content { min-width: 0; min-height: 0; }
 .crop-trend-modal .history-line-panel { min-height: 390px; }
 .crop-trend-modal .history-line-y-axis, .crop-trend-modal .history-line-chart { min-height: 320px; }
-.crop-trend-loading { display: grid; place-items: center; min-height: 390px; color: var(--muted); }
-.crop-trend-refreshing { margin-top: 8px; color: var(--muted); font-size: 12px; text-align: center; }
+.crop-trend-loading { display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; min-height: 390px; }
+.crop-trend-progress { color: var(--muted); font-size: 13px; }
+.crop-trend-modal .verification-slot { width: min(100%, 348px); }
+.crop-trend-modal [data-verification-widget]:not(:empty) { display: grid; justify-items: center; margin-top: 6px; }
+.crop-trend-chart-overlay {
+  position: absolute;
+  z-index: 4;
+  top: 8px;
+  right: 8px;
+  width: min(320px, calc(100% - 16px));
+  display: grid;
+  justify-items: end;
+  pointer-events: none;
+}
+.crop-trend-chart-overlay > .verification-slot {
+  width: 100%;
+  padding: 8px;
+  background: var(--surface);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, .14);
+  pointer-events: auto;
+}
+.crop-trend-chart-overlay > .crop-trend-progress {
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--surface);
+}
+.crop-trend-modal .verification-slot:not([hidden]) + .crop-trend-progress { display: none; }
 .price-alert-backdrop {
   position: fixed;
   inset: 0;

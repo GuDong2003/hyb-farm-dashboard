@@ -37,6 +37,27 @@ async function withMemoryCache(cache, callback) {
   }
 }
 
+function createReadBudget(requests = [], allow = () => true) {
+  return {
+    idFromName(name) {
+      assert.equal(name, 'history');
+      return name;
+    },
+    get() {
+      return { async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = await request.json();
+        requests.push({ path, ...body });
+        if (path === '/settle') return Response.json({ ok: true });
+        assert.equal(path, '/reserve-price-read');
+        return Response.json(allow(body.cost)
+          ? { allowed: true, reservation: 'price-recovery' }
+          : { allowed: false, reason: 'budget' });
+      } };
+    }
+  };
+}
+
 function publishedSnapshot() {
   return {
     version: 1,
@@ -59,8 +80,11 @@ function publishedSnapshot() {
 test('default and compact trend reads use the published KV snapshot before D1', async () => {
   const cache = createMemoryCache();
   const snapshot = publishedSnapshot();
+  snapshot.defaultUpdatedAt = Date.now();
+  const budgetRequests = [];
   let d1Reads = 0;
   const env = {
+    HISTORY_ACCESS: createReadBudget(budgetRequests),
     LATEST_KV: {
       async get(key, options) {
         assert.equal(key, 'latest-snapshot-v1');
@@ -87,14 +111,17 @@ test('default and compact trend reads use the published KV snapshot before D1', 
   });
 
   assert.equal(d1Reads, 0);
+  assert.equal(budgetRequests.length, 0);
 });
 
 test('incomplete trend hydration is retryable and never caches an empty result', async () => {
   const cache = createMemoryCache();
   const snapshot = publishedSnapshot();
+  snapshot.defaultUpdatedAt = Date.now();
   delete snapshot.priceChangeWindows;
   let d1Reads = 0;
   const env = {
+    HISTORY_ACCESS: createReadBudget(),
     LATEST_KV: { async get() { return snapshot; } },
     PRICE_DB: {
       prepare() {
@@ -180,11 +207,13 @@ test('legacy published snapshots backfill compact windows once and remain readab
     version: 1,
     source: 'cloud-default',
     capturedAt: LATEST_AT,
+    defaultUpdatedAt: Date.now(),
     prices: { shop: { carrot: 100 } }
   };
   let d1Reads = 0;
   const puts = [];
   const env = {
+    HISTORY_ACCESS: createReadBudget(),
     LATEST_KV: {
       async get() { return legacy; },
       async put(key, value) { puts.push({ key, value: JSON.parse(value) }); }
@@ -216,7 +245,9 @@ test('cold D1 snapshot hydration reuses the single history read for trend data',
   const cache = createMemoryCache();
   let prepareCount = 0;
   const preparedSql = [];
+  const budgetRequests = [];
   const env = {
+    HISTORY_ACCESS: createReadBudget(budgetRequests),
     PRICE_DB: {
       prepare(sql) {
         prepareCount += 1;
@@ -245,7 +276,8 @@ test('cold D1 snapshot hydration reuses the single history read for trend data',
                     captured_at: LATEST_AT,
                     prices_json: JSON.stringify({ carrot: 100 }),
                     history_snapshot_count: 2337
-                  }]
+                  }],
+                  meta: { rows_read: 2342 }
                 };
               }
             };
@@ -265,6 +297,83 @@ test('cold D1 snapshot hydration reuses the single history read for trend data',
   assert.equal(prepareCount, 2);
   assert.match(preparedSql[1], /COUNT\(\*\)/i);
   assert.match(preparedSql[1], /history_snapshot_count/i);
+  assert.match(preparedSql[1], /INDEXED BY idx_price_history_cursor[\s\S]*LIMIT 7501/);
+  assert.match(preparedSql[1], /LIMIT 2001/);
+  assert.deepEqual(budgetRequests, [
+    { path: '/reserve-price-read', cost: 1 },
+    { path: '/settle', id: 'price-recovery', rows: 1 },
+    { path: '/reserve-price-read', cost: 10_000 },
+    { path: '/settle', id: 'price-recovery', rows: 2342 }
+  ]);
+});
+
+test('exhausted public read budget serves last good prices and trends without querying D1', async () => {
+  const cache = createMemoryCache();
+  const origin = 'https://cache.test';
+  const defaultUrl = origin + '/api/default-prices';
+  const trendUrl = origin + '/api/price-trends?window=24h';
+  let published = { ...publishedSnapshot(), defaultUpdatedAt: Date.now() };
+  let d1Reads = 0;
+  const budgetRequests = [];
+  const env = {
+    HISTORY_ACCESS: createReadBudget(budgetRequests, () => false),
+    LATEST_KV: { async get() { return published; } },
+    PRICE_DB: {
+      prepare() {
+        d1Reads += 1;
+        throw new Error('budget denial must happen before D1');
+      }
+    }
+  };
+
+  await withMemoryCache(cache, async () => {
+    assert.equal((await worker.fetch(new Request(defaultUrl), env)).status, 200);
+    assert.equal((await worker.fetch(new Request(trendUrl), env)).status, 200);
+    published = null;
+    cache.entries.delete(defaultUrl);
+    cache.entries.delete(trendUrl + '&_cache=v2');
+
+    const prices = await worker.fetch(new Request(defaultUrl), env);
+    const trend = await worker.fetch(new Request(trendUrl + '&ignored=1'), env);
+    assert.equal(prices.status, 200);
+    assert.equal(trend.status, 200);
+    assert.equal(prices.headers.get('cache-control'), 'no-store');
+    assert.equal(trend.headers.get('cache-control'), 'no-store');
+    assert.equal((await prices.json()).snapshot.prices.shop.carrot, 100);
+    assert.equal((await trend.json()).trends.carrot.rate, 10);
+
+    const unavailable = await worker.fetch(new Request(origin + '/api/price-trends?window=7d'), env);
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.headers.get('retry-after'), '60');
+  });
+
+  assert.equal(d1Reads, 0);
+  assert.deepEqual(budgetRequests, Array.from({ length: 3 }, () => ({ path: '/reserve-price-read', cost: 1 })));
+});
+
+test('when only a legacy snapshot exists, budget denial preserves its prices without republishing it', async () => {
+  const cache = createMemoryCache();
+  const legacy = publishedSnapshot();
+  legacy.defaultUpdatedAt = Date.now();
+  delete legacy.priceChangeWindows;
+  let writes = 0;
+  const budgetRequests = [];
+  const env = {
+    HISTORY_ACCESS: createReadBudget(budgetRequests, () => false),
+    LATEST_KV: {
+      async get() { return legacy; },
+      async put() { writes += 1; }
+    },
+    PRICE_DB: { prepare() { assert.fail('read budget is exhausted'); } }
+  };
+
+  await withMemoryCache(cache, async () => {
+    const response = await worker.fetch(new Request('https://cache.test/api/default-prices'), env);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).snapshot.prices.shop.carrot, 100);
+  });
+  assert.equal(writes, 0);
+  assert.deepEqual(budgetRequests, [{ path: '/reserve-price-read', cost: 10_000 }]);
 });
 
 test('trend windows use independent edge keys and short/long cache lifetimes', async () => {

@@ -46,6 +46,10 @@ An administrator starts a full catalog update in Settings. The current browser o
 
 The top-bar cumulative visitor badge uses a random browser-local visitor ID. On the first visit the Worker hashes that ID and stores only the hash marker plus an aggregate count in a Durable Object; the object serializes the counter operation. Visitor requests do not read or write D1 or KV, and later visits reuse the local marker and read the current count without browser or edge caching. This is an approximate anonymous browser/device count, not an account or person identifier.
 
+## Turnstile and History Access
+
+When configured, the dashboard loads Cloudflare Turnstile on administrator login and when an unusual pattern of uncached history reads calls for verification. The Worker sends the verification token and Cloudflare-supplied IP to Siteverify. A signed browser cookie identifies the history session for request limits and holds a 30-minute verified expiry after a successful history challenge. The history budget stores usage totals. Short-lived records used to measure distinct queries and prevent token reuse hold hashes and expiry times.
+
 ## What Cloudflare Sees
 
 For normal page use, Cloudflare receives asset/API requests such as:

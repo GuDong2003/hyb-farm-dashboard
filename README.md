@@ -141,8 +141,9 @@ cdk.hybgzs.com
 | --- | --- | --- |
 | `GET` | `/api/default-prices` | 获取当前云端默认价格及趋势 |
 | `POST` | `/api/price-submissions` | 校验并提交价格快照 |
-| `GET` | `/api/price-history` | 用户主动打开历史页面时获取完整云端快照 |
-| `GET` | `/api/price-series?seedId=carrot&window=7d` | 只获取指定作物与时间窗口的历史曲线（按组合边缘缓存） |
+| `GET` | `/api/price-history` | 获取最近 50 条云端快照，使用响应的 `nextCursor` 作为 `before` 读取下一页 |
+| `GET` | `/api/price-series?seedId=carrot&window=7d` | 获取指定作物的历史曲线，长区间按时间桶取代表点，缩放时可请求固定七天区间明细 |
+| `POST` | `/api/history/verify` | 异常冷查询触发时校验 Turnstile，并为当前浏览器记录 30 分钟验证结果 |
 | `GET` / `POST` | `/api/visitor-usage` | 读取或登记匿名累计访客数（仅 Durable Object，实时读取） |
 | `GET` | `/api/site-config` | 获取公开站点开关（不含认证信息，实时读取） |
 | `GET` | `/api/crop-catalog` | 获取已发布的作物图鉴 |
@@ -167,6 +168,30 @@ npm run dev
 ```
 
 本地开发服务器默认由 Wrangler 启动。
+
+### Cloudflare Turnstile
+
+在 Cloudflare 的 Turnstile 页面创建 Managed 组件，允许访问仪表盘的实际域名。把公开 Site Key 配到 Worker 变量 `TURNSTILE_SITE_KEY`，把 Secret Key 保存为 Worker Secret `TURNSTILE_SECRET_KEY`。管理员登录和异常历史请求共用组件配置，服务端分别校验 `admin_login` 和 `history_access`。
+
+- 正常历史读取使用分页和边缘缓存。默认先观察同一会话一分钟内超过 15 个不同的未缓存历史查询，日志事件为 `history_risk_observed`。核对正常使用后，将 Worker 变量 `HISTORY_RISK_MODE` 设为 `enforce`。
+- 历史列表、作物曲线、现价和涨跌幅的公开 D1 读取共用 `HISTORY_DAILY_READ_BUDGET`，默认每天 200,000 读取行。现价和涨跌幅优先使用采价或全量更新发布的快照。公开回退先预扣读取额度，再按实际读取量结算。额度不足时优先显示已有快照或近期缓存。采价发布使用自己的写入流程。每会话的历史限流起点为每分钟 30 次。
+- 本机可使用官方测试密钥，设置 `TURNSTILE_TEST_MODE=1` 并通过本地 HTTPS 验证。官方测试密钥仅允许本机回环地址。线上用真实组件和密钥。
+
+[Cloudflare 组件配置](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/) · [官方测试密钥](https://developers.cloudflare.com/turnstile/troubleshooting/testing/)
+
+### Cloudflare 边缘限频
+
+在 `gudong226.com` 的 Cloudflare 安全规则中创建一条「速率限制规则」。匹配表达式如下。
+
+```text
+http.request.uri.path in {"/api/price-history" "/api/price-series" "/api/default-prices" "/api/price-trends"}
+```
+
+- 套餐支持主机名匹配时，在表达式前加 `http.host eq "hyb.gudong226.com" and`。免费套餐按路径匹配整个区域，启用前核对其他子域是否使用同名路径。
+- 以 IP 计数，初始阈值为 10 秒内 60 次请求。超限后阻止 10 秒，使用默认的 `429` 响应。上线后根据正常访问峰值和安全事件调整阈值。
+- 启用后核对正式域名及其他仍对外开放的 Worker 入口，确认它们受到适用的访问控制。
+
+[Cloudflare 控制台配置步骤](https://developers.cloudflare.com/waf/rate-limiting-rules/create-zone-dashboard/)
 
 ## 部署
 

@@ -43,7 +43,7 @@ test('price-series reads only the requested crop/window and caches each query in
         prepareCalls.push(sql);
         return {
           bind(...bindings) {
-            assert.equal(bindings[0], 7 * 24 * HOUR);
+            assert.match(bindings[0], /^\$\."(?:carrot|corn)"$/);
             assert.equal(bindings[1], 7 * 24 * HOUR + HOUR);
             return {
               async all() {
@@ -77,11 +77,11 @@ test('price-series reads only the requested crop/window and caches each query in
   });
 
   assert.equal(prepareCalls.length, 2, 'the same crop/window is served from edge cache');
-  assert.match(prepareCalls[0], /json_extract\(prices_json, '\$\.carrot'\)/);
+  assert.match(prepareCalls[0], /json_extract\(prices_json, \?\)/);
   assert.match(prepareCalls[0], /captured_at >=/);
   assert.doesNotMatch(prepareCalls[0], /SELECT id, submitted_at, accepted_at, captured_at, source, prices_json/);
-  assert.ok(cache.entries.has('https://cache.test/api/price-series?seedId=carrot&window=7d'));
-  assert.ok(cache.entries.has('https://cache.test/api/price-series?seedId=corn&window=7d'));
+  assert.ok(cache.entries.has('https://cache.test/api/price-series?seedId=carrot&window=7d&_hyb_history=v2'));
+  assert.ok(cache.entries.has('https://cache.test/api/price-series?seedId=corn&window=7d&_hyb_history=v2'));
 });
 
 test('price-series skips snapshots that have no price for a newly added crop', async () => {
@@ -93,8 +93,11 @@ test('price-series skips snapshots that have no price for a newly added crop', a
   const env = {
     PRICE_DB: {
       prepare(sql) {
-        assert.match(sql, /json_extract\(prices_json, '\$\.cherry_radish'\)/);
-        return { bind: () => ({ all: async () => ({ results: rows }) }) };
+        assert.match(sql, /json_extract\(prices_json, \?\)/);
+        return { bind(path) {
+          assert.equal(path, '$."cherry_radish"');
+          return { all: async () => ({ results: rows }) };
+        } };
       }
     }
   };

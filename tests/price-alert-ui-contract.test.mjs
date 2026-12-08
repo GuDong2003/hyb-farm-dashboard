@@ -11,17 +11,18 @@ const [app, html, userscript, style, readme] = await Promise.all([
 ]);
 
 test('page versions critical assets and loads price-alert utilities before the application', () => {
-  const criticalAssets = [...html.matchAll(/(?:href|src)="(\.\/(?:style\.css|chart-time-utils\.js|price-alert-utils\.js|app\.js)[^"]*)"/g)]
+  const criticalAssets = [...html.matchAll(/(?:href|src)="(\.\/(?:style\.css|chart-time-utils\.js|price-alert-utils\.js|turnstile\.js|app\.js)[^"]*)"/g)]
     .map((match) => match[1]);
   assert.deepEqual(criticalAssets, [
-    './style.css?v=20261208-admin-settings',
+    './style.css?v=20261208-turnstile-history',
     './chart-time-utils.js?v=20260911-live-cache',
     './price-alert-utils.js?v=20260911-live-cache',
-    './app.js?v=20261208-admin-settings'
+    './turnstile.js?v=20261208-turnstile-history',
+    './app.js?v=20261208-turnstile-history'
   ]);
 
   const priceAlertIndex = html.indexOf('./price-alert-utils.js?v=20260911-live-cache');
-  const appIndex = html.indexOf('./app.js?v=20261208-admin-settings');
+  const appIndex = html.indexOf('./app.js?v=20261208-turnstile-history');
   assert.ok(priceAlertIndex < appIndex, 'price-alert-utils.js loads before app.js');
 });
 

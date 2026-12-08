@@ -39,6 +39,8 @@
   const CLOUD_SUBMIT_ENDPOINT = '/api/price-submissions';
   const CLOUD_HISTORY_ENDPOINT = '/api/price-history';
   const CLOUD_PRICE_SERIES_ENDPOINT = '/api/price-series';
+  const HISTORY_VERIFY_ENDPOINT = '/api/history/verify';
+  const SERIES_DETAIL_MS = 7 * 24 * 60 * MINUTE_MS;
   const SITE_CONFIG_ENDPOINT = '/api/site-config';
   const ADMIN_LOGIN_ENDPOINT = '/api/admin/login';
   const ADMIN_SESSION_ENDPOINT = '/api/admin/session';
@@ -137,6 +139,11 @@
   let dbPromise = null;
   let appReady = false;
   let priceBridgeRequest = null;
+  let turnstileSiteKey = '';
+  let activeVerification = null;
+  let historyVerification = null;
+  let trendDetailTimer = null;
+  let lastFailedTrendQuery = null;
   let priceBridgeListenerInstalled = false;
   let cropCatalog = null;
   let cropCatalogRequest = null;
@@ -412,8 +419,10 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       state.siteConfig = normalizeSiteConfig(data && data.config);
+      turnstileSiteKey = String(data?.turnstile?.siteKey || '');
     } catch (_) {
       state.siteConfig = { ...DEFAULT_SITE_CONFIG };
+      turnstileSiteKey = '';
     }
     if (renderAfter) render();
     return state.siteConfig;
@@ -452,17 +461,21 @@
     state.admin.error = '';
     render();
     try {
+      const turnstileToken = turnstileSiteKey
+        ? await runVerification('admin', turnstileSiteKey, 'admin_login') : undefined;
       const response = await fetch(ADMIN_LOGIN_ENDPOINT, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         cache: 'no-store',
-        body: JSON.stringify({ password: String(password || '') })
+        body: JSON.stringify({ password: String(password || ''), turnstileToken })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.ok) {
         const retryAfter = Number(response.headers.get('retry-after'));
         state.admin.busy = false;
-        state.admin.error = response.status === 429 && retryAfter > 0
+        state.admin.error = String(data.error || '').startsWith('turnstile_')
+          ? verificationError(data.error, retryAfter)
+          : response.status === 429 && retryAfter > 0
           ? `登录暂时锁定，请约 ${Math.ceil(retryAfter / 60)} 分钟后重试。`
           : response.status === 503 ? '管理员服务暂时不可用，请稍后重试。' : '管理员密码错误或登录失败。';
         render();
@@ -479,9 +492,11 @@
       render();
       void refreshCropSyncPage();
       return true;
-    } catch (_) {
+    } catch (error) {
       state.admin.busy = false;
-      state.admin.error = '管理员服务暂时不可用，请稍后重试。';
+      if (error?.name === 'AbortError') return false;
+      state.admin.error = error?.message?.startsWith('安全验证')
+        ? error.message : '管理员服务暂时不可用，请稍后重试。';
       render();
       return false;
     }
@@ -652,26 +667,119 @@
     });
   }
 
+  function currentVerificationScope() {
+    if (state.view === 'settings' && state.admin.loginOpen) return 'admin';
+    if (state.view === 'history') return 'history';
+    return state.view === 'table' && state.trendModalSeedId ? 'trend:' + state.trendModalSeedId : '';
+  }
+
+  function verificationSlot(name, prompt = '') {
+    return `<div class="verification-slot" data-verification-slot="${name}" data-verification-prompt="${escapeHtml(prompt)}" hidden>
+      <p data-verification-message role="status"></p><div data-verification-widget></div>
+    </div>`;
+  }
+
+  function runVerification(scope, siteKey, action) {
+    if (scope !== currentVerificationScope()) return Promise.reject(new DOMException('已取消验证', 'AbortError'));
+    if (activeVerification?.scope === scope) return activeVerification.promise;
+    const name = scope.startsWith('trend:') ? 'trend' : scope;
+    const host = document.querySelector(`[data-verification-slot="${name}"]`);
+    if (!host || !window.HYBTurnstile || !siteKey) return Promise.reject(new Error('安全验证暂时不可用，请重试。'));
+    activeVerification?.controller.abort();
+    const controller = new AbortController();
+    const attempt = { scope, controller };
+    activeVerification = attempt;
+    attempt.promise = window.HYBTurnstile.run(host, siteKey, action, controller.signal).finally(() => {
+      if (activeVerification === attempt) activeVerification = null;
+    });
+    return attempt.promise;
+  }
+
+  function verificationError(code, retryAfter) {
+    if (code === 'turnstile_rate_limited') return `安全验证请求过多，请 ${retryAfter || 60} 秒后重试。`;
+    if (code === 'turnstile_unavailable') return '安全验证暂时不可用，请重试。';
+    return '安全验证未完成，请重试。';
+  }
+
+  function updateTrendHistoryProgress(scope) {
+    if (!scope.startsWith('trend:') || scope !== currentVerificationScope()) return;
+    const progress = document.querySelector('[data-trend-history-progress]');
+    if (!progress) return;
+    progress.hidden = !state.trendHistoryLoading;
+    progress.textContent = historyVerification?.scope === scope ? '等待验证' : progress.dataset.trendHistoryProgress;
+  }
+
+  function verifyHistory(scope, siteKey) {
+    if (historyVerification?.scope === scope) return historyVerification.promise;
+    const attempt = { scope };
+    historyVerification = attempt;
+    updateTrendHistoryProgress(scope);
+    attempt.promise = runVerification(scope, siteKey, 'history_access').then(async (turnstileToken) => {
+      const response = await fetch(HISTORY_VERIFY_ENDPOINT, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        cache: 'no-store', body: JSON.stringify({ turnstileToken })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        throw new Error(verificationError(data.error, Number(response.headers.get('retry-after'))));
+      }
+    }).finally(() => {
+      if (historyVerification !== attempt) return;
+      historyVerification = null;
+      updateTrendHistoryProgress(scope);
+    });
+    return attempt.promise;
+  }
+
+  async function fetchHistoryData(endpoint, scope, readyForVerification) {
+    const request = async () => {
+      const response = await fetch(endpoint, { headers: { accept: 'application/json' }, cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      return { response, data };
+    };
+    let { response, data } = await request();
+    if (response.status === 403 && data.error === 'history_verification_required') {
+      if (readyForVerification) await readyForVerification.catch(() => {});
+      await verifyHistory(scope, data.siteKey || turnstileSiteKey);
+      if (scope !== currentVerificationScope()) throw new DOMException('已取消查询', 'AbortError');
+      ({ response, data } = await request());
+    }
+    if (!response.ok || data.ok === false) {
+      const retryAfter = Number(response.headers.get('retry-after')) || 60;
+      if (response.status === 429) throw new Error(`查询太频繁，请 ${retryAfter} 秒后重试。`);
+      if (data.error === 'history_busy') throw new Error('云端历史暂时繁忙，请稍后重试。');
+      if (data.error === 'history_verification_required') throw new Error('安全验证未完成，请重试。');
+      throw new Error('云端历史暂时无法读取，请重试。');
+    }
+    return { ...data, cachedAt: Number(response.headers.get('x-hyb-history-cached-at')) || 0 };
+  }
+
   async function loadHistoryAlerts(force) {
     if (state.historyLoading) return;
     if (!force && state.historyAlerts && Date.now() - state.historyLoadedAt < 60 * 1000) return;
     state.historyLoading = true;
     state.historyError = '';
     try {
+      const localHistory = allSnapshots().then((snapshots) => {
+        const local = buildSnapshotChangeHistory(snapshots, HISTORY_ANOMALY_THRESHOLD);
+        state.historyAlerts = { cloud: state.historyAlerts?.cloud || emptyHistoryResult(), local };
+        if (state.view === 'history') render();
+      });
       const [cloudResult, localSnapshots] = await Promise.allSettled([
-        fetchCloudHistoryAlerts(force),
-        allSnapshots()
+        fetchCloudHistoryAlerts('', localHistory),
+        localHistory
       ]);
       const cloud = cloudResult.status === 'fulfilled'
         ? cloudResult.value
-        : emptyHistoryResult();
-      const local = buildSnapshotChangeHistory(localSnapshots.status === 'fulfilled' ? localSnapshots.value : [], HISTORY_ANOMALY_THRESHOLD);
-      state.historyAlerts = { cloud, local };
-      state.historyLoadedAt = Date.now();
+        : state.historyAlerts?.cloud || emptyHistoryResult();
+      state.historyAlerts = { cloud, local: state.historyAlerts?.local || emptyHistoryResult() };
+      if (cloudResult.status === 'fulfilled') state.historyLoadedAt = Date.now();
       const errors = [];
-      if (cloudResult.status === 'rejected') errors.push(`云端历史：${String(cloudResult.reason && cloudResult.reason.message || cloudResult.reason)}`);
-      if (localSnapshots.status === 'rejected') errors.push(`本地历史：${String(localSnapshots.reason && localSnapshots.reason.message || localSnapshots.reason)}`);
-      state.historyError = errors.join('；');
+      if (cloudResult.status === 'rejected' && cloudResult.reason?.name !== 'AbortError') {
+        errors.push(String(cloudResult.reason?.message || '云端历史暂时无法读取，请重试。'));
+      }
+      if (localSnapshots.status === 'rejected') errors.push('本地历史暂时无法读取。');
+      state.historyError = errors.join(' ');
     } finally {
       state.historyLoading = false;
     }
@@ -687,17 +795,39 @@
     state.historyLoadedAt = Date.now();
   }
 
-  async function fetchCloudHistoryAlerts(force) {
-    const endpoint = `${CLOUD_HISTORY_ENDPOINT}?threshold=${encodeURIComponent(HISTORY_ANOMALY_THRESHOLD)}`;
-    const headers = { accept: 'application/json' };
-    if (force) headers['cache-control'] = 'no-cache';
-    const response = await fetch(endpoint, {
-      headers,
-      cache: force ? 'reload' : 'default'
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data || data.ok === false) throw new Error(data.error || data.reason || `HTTP ${response.status}`);
-    return normalizeHistoryResult(data);
+  async function fetchCloudHistoryAlerts(before = '', readyForVerification) {
+    const endpoint = CLOUD_HISTORY_ENDPOINT + (before ? '?before=' + encodeURIComponent(before) : '');
+    const data = await fetchHistoryData(endpoint, 'history', readyForVerification);
+    if (!Array.isArray(data.snapshots)) return normalizeHistoryResult(data);
+    return {
+      snapshots: data.snapshots.map(snapshotHistoryRow).filter(Boolean),
+      nextCursor: String(data.nextCursor || ''),
+      cachedAt: data.cachedAt
+    };
+  }
+
+  async function loadNextHistoryPage() {
+    if (state.historyLoading) return;
+    const cloud = state.historyAlerts?.cloud;
+    if (cloud?.nextCursor) {
+      state.historyLoading = true;
+      state.historyError = '';
+      render();
+      try {
+        const page = await fetchCloudHistoryAlerts(cloud.nextCursor);
+        state.historyAlerts.cloud = {
+          ...page, snapshots: [...cloud.snapshots, ...page.snapshots], cachedAt: page.cachedAt || cloud.cachedAt
+        };
+      } catch (error) {
+        if (error?.name !== 'AbortError') state.historyError = error.message;
+        return;
+      } finally {
+        state.historyLoading = false;
+        if (state.historyError && state.view === 'history') render();
+      }
+    }
+    state.historyVisibleCount += HISTORY_PAGE_SIZE;
+    if (state.view === 'history') render();
   }
 
   function normalizeTrendHistoryWindow(value) {
@@ -742,14 +872,15 @@
     return configured === '1h' ? '6h' : configured;
   }
 
-  function trendHistoryCacheKey(seedId, windowValue) {
-    return `${seedId}:${normalizeTrendHistoryWindow(windowValue)}`;
+  function trendHistoryCacheKey(seedId, windowValue, block = null) {
+    return `${seedId}:${normalizeTrendHistoryWindow(windowValue)}${block == null ? '' : ':' + block}`;
   }
 
   function cachedTrendHistoryForSeed(seedId, requestedWindow) {
     const requestedMs = trendHistoryWindowMilliseconds(requestedWindow);
     const entries = Object.values(state.trendHistoryCache || {})
-      .filter((entry) => entry && entry.seedId === seedId && entry.result)
+      .filter((entry) => entry && entry.seedId === seedId && entry.result && entry.block == null)
+      .filter((entry) => requestedMs > SERIES_DETAIL_MS || !entry.aggregate)
       .filter((entry) => Number(entry.windowMs) >= requestedMs || requestedMs === Number.POSITIVE_INFINITY && entry.window === 'all')
       .sort((left, right) => Number(left.windowMs) - Number(right.windowMs));
     return entries[0] || null;
@@ -757,39 +888,41 @@
 
   function widestCachedTrendHistoryForSeed(seedId) {
     return Object.values(state.trendHistoryCache || {})
-      .filter((entry) => entry && entry.seedId === seedId && entry.result)
+      .filter((entry) => entry && entry.seedId === seedId && entry.result && entry.block == null)
       .sort((left, right) => Number(right.windowMs) - Number(left.windowMs))[0] || null;
   }
 
-  async function loadCropTrendHistory(seedId, windowValue, force) {
+  async function loadCropTrendHistory(seedId, windowValue, force, block = null) {
     if (!SEED_BY_ID[seedId]) return false;
     const normalizedWindow = normalizeTrendHistoryWindow(windowValue) || initialTrendHistoryWindow();
-    const cacheKey = trendHistoryCacheKey(seedId, normalizedWindow);
-    if (!force && cachedTrendHistoryForSeed(seedId, normalizedWindow)) return false;
+    const cacheKey = trendHistoryCacheKey(seedId, normalizedWindow, block);
+    if (!force && (block == null ? cachedTrendHistoryForSeed(seedId, normalizedWindow) : state.trendHistoryCache[cacheKey])) return false;
     if (trendHistoryRequests[cacheKey]) return trendHistoryRequests[cacheKey];
 
     state.trendHistoryLoading = true;
     state.trendHistoryError = '';
     const request = (async () => {
       try {
-        const endpoint = `${CLOUD_PRICE_SERIES_ENDPOINT}?seedId=${encodeURIComponent(seedId)}&window=${encodeURIComponent(normalizedWindow)}`;
-        const headers = { accept: 'application/json' };
-        if (force) headers['cache-control'] = 'no-cache';
-        const response = await fetch(endpoint, {
-          headers,
-          cache: force ? 'reload' : 'default'
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data || data.ok === false) throw new Error(data.error || data.reason || `HTTP ${response.status}`);
+        const endpoint = `${CLOUD_PRICE_SERIES_ENDPOINT}?seedId=${encodeURIComponent(seedId)}&window=${encodeURIComponent(normalizedWindow)}${block == null ? '' : '&block=' + block}`;
+        const data = await fetchHistoryData(endpoint, 'trend:' + seedId);
         state.trendHistoryCache[cacheKey] = {
           seedId,
           window: normalizedWindow,
           windowMs: trendHistoryWindowMilliseconds(normalizedWindow),
+          block,
+          aggregate: Boolean(data.aggregate),
+          cachedAt: data.cachedAt,
           result: normalizeHistoryResult(data)
         };
+        const detailKeys = Object.keys(state.trendHistoryCache).filter(key => state.trendHistoryCache[key].block != null);
+        detailKeys.slice(0, Math.max(0, detailKeys.length - 36)).forEach(key => delete state.trendHistoryCache[key]);
+        if (lastFailedTrendQuery?.cacheKey === cacheKey) lastFailedTrendQuery = null;
         return true;
       } catch (error) {
-        state.trendHistoryError = String(error && error.message || error);
+        if (error?.name !== 'AbortError' && state.trendModalSeedId === seedId) {
+          state.trendHistoryError = String(error?.message || '云端曲线暂时无法读取。');
+          lastFailedTrendQuery = { cacheKey, seedId, window: normalizedWindow, block };
+        }
         return false;
       } finally {
         delete trendHistoryRequests[cacheKey];
@@ -2520,6 +2653,11 @@
   }
 
   function render() {
+    if (activeVerification) {
+      if (activeVerification.scope === currentVerificationScope()) return;
+      activeVerification.controller.abort();
+      activeVerification = null;
+    }
     if (trendChartUpdateFrame) {
       window.cancelAnimationFrame(trendChartUpdateFrame);
       trendChartUpdateFrame = 0;
@@ -2564,6 +2702,7 @@
     `;
     document.body.classList.toggle('modal-open', cropTrendModalVisible || Boolean(priceAlertModal));
     bindEvents();
+    if (cropTrendModalVisible) scheduleTrendDetails();
     if (priceAlertModal) schedulePriceAlertModalFocus();
   }
 
@@ -2588,8 +2727,8 @@
           ${visibleRecords.length
             ? `<div class="history-snapshot-list">${visibleRecords.map(renderHistorySnapshot).join('')}</div>`
             : '<div class="history-empty">暂无价格快照。</div>'}
-          ${visibleCount < records.length
-            ? `<div class="history-load-more"><button class="btn" data-action="load-more-history">继续加载 ${Math.min(HISTORY_PAGE_SIZE, records.length - visibleCount)} 条</button></div>`
+          ${cloud.nextCursor || visibleCount < records.length
+            ? `<div class="history-load-more"><button class="btn" data-action="load-more-history" ${state.historyLoading ? 'disabled' : ''}>${state.historyLoading ? '正在加载…' : '继续加载'}</button></div>`
             : ''}
         </section>
       `;
@@ -2602,12 +2741,14 @@
           </div>
           <div class="history-stats">
             <span class="history-stat-chip"><span>本地历史</span><strong>${state.historyCount}</strong><span>条</span></span>
-            <span class="history-stat-chip"><span>云端快照</span><strong>${cloud.totalSnapshots}</strong><span>条</span></span>
+            <span class="history-stat-chip"><span>云端快照</span><strong>${state.cloudHistoryCount ?? cloud.totalSnapshots ?? cloud.snapshots?.length ?? 0}</strong><span>条</span></span>
             <span class="history-stat-chip"><span>合并记录</span><strong>${records.length}</strong><span>条</span></span>
-            <button class="btn" data-action="refresh-history">刷新历史</button>
+            <button class="btn" data-action="refresh-history" ${state.historyLoading ? 'disabled' : ''}>刷新历史</button>
           </div>
         </section>
-        ${state.historyError ? `<div class="history-error">历史读取失败：${escapeHtml(state.historyError)}</div>` : ''}
+        ${verificationSlot('history')}
+        ${state.historyError ? `<div class="history-error" role="status">${escapeHtml(state.historyError)}</div>` : ''}
+        ${cloud.cachedAt ? `<div class="history-cache-note">云端历史缓存 · ${escapeHtml(formatTime(cloud.cachedAt))}</div>` : ''}
         ${historyContent}
       </div>
     `;
@@ -2615,6 +2756,13 @@
 
   function historySnapshotRecords(cloud, local) {
     const recordMap = new Map();
+    const recordAt = (capturedAt, origin) => {
+      const key = String(capturedAt);
+      if (!recordMap.has(key)) recordMap.set(key, { key, capturedAt, prices: {}, sources: new Set() });
+      const record = recordMap.get(key);
+      record.sources.add(origin);
+      return record;
+    };
     [
       { result: local, origin: 'local' },
       { result: cloud, origin: 'cloud' }
@@ -2626,19 +2774,13 @@
           const capturedAt = Number(point && point.capturedAt);
           const price = Number(point && point.price);
           if (!Number.isFinite(capturedAt) || capturedAt <= 0 || !Number.isFinite(price) || price < 0) return;
-          const key = String(capturedAt);
-          const record = recordMap.get(key) || {
-            key,
-            capturedAt,
-            prices: {},
-            sources: new Set()
-          };
-          record.prices[seedId] = price;
-          record.sources.add(origin);
-          recordMap.set(key, record);
+          recordAt(capturedAt, origin).prices[seedId] = price;
         });
       });
     });
+    for (const snapshot of cloud?.snapshots || []) {
+      Object.assign(recordAt(snapshot.capturedAt, 'cloud').prices, snapshot.prices);
+    }
     return Array.from(recordMap.values())
       .map((record) => ({
         key: record.key,
@@ -3219,18 +3361,23 @@
     );
   }
 
-  function renderHistoryLineChart(group, result, options) {
+  function renderHistoryLineChart(group, result, options, statusMarkup) {
     const chartOptions = options || {};
     const model = historyLineChartModel(group, result, chartOptions);
     const scalePicker = renderChartScalePicker(model);
+    const renderHeading = (actions) => `
+      <div class="history-line-head">
+        <div class="history-line-title"><strong>价格趋势</strong>${scalePicker}<span class="history-chart-help">滚轮：放大/缩小 · 左键：拖动</span></div>
+        ${actions}
+      </div>
+    `;
     if (model.timelinePoints.length < 2) {
       return `
         <aside class="history-line-panel">
-          <div class="history-line-head">
-            <div class="history-line-title"><strong>价格趋势</strong>${scalePicker}<span class="history-chart-help">滚轮：放大/缩小 · 左键：拖动</span></div>
-            <span>暂无</span>
-          </div>
-          <div class="history-line-empty">趋势数据不足</div>
+          ${renderHeading('<span>暂无</span>')}
+          ${state.trendHistoryLoading
+            ? `<div class="crop-trend-loading">${statusMarkup}</div>`
+            : '<div class="history-line-empty">趋势数据不足</div>'}
         </aside>
       `;
     }
@@ -3250,10 +3397,7 @@
       : '';
     return `
       <aside class="history-line-panel" data-history-line-panel>
-        <div class="history-line-head">
-          <div class="history-line-title"><strong>价格趋势</strong>${scalePicker}<span class="history-chart-help">滚轮：放大/缩小 · 左键：拖动</span></div>
-          <div class="history-line-head-actions"><span data-history-chart-stats>${frame.chartStats}</span>${anomalyToggle}</div>
-        </div>
+        ${renderHeading(`<div class="history-line-head-actions"><span data-history-chart-stats>${frame.chartStats}</span>${anomalyToggle}</div>`)}
         <div class="history-line-chart-layout" data-history-chart-layout style="--history-axis-width:${frame.axisWidth}px">
           <div class="history-line-y-axis" data-history-y-axis aria-hidden="true">
             ${frame.axisContent}
@@ -3267,6 +3411,7 @@
               <span data-history-point-tooltip-price></span>
             </div>
           </div>
+          <div class="crop-trend-chart-overlay">${statusMarkup}</div>
         </div>
         <div class="history-line-meta" data-history-chart-meta>${frame.metaContent}</div>
       </aside>
@@ -3614,6 +3759,7 @@
         button.setAttribute('aria-pressed', active ? 'true' : 'false');
       });
     }
+    scheduleTrendDetails();
   }
 
   function scheduleTrendChartViewportRefresh() {
@@ -3703,21 +3849,24 @@
     const local = alerts.local || emptyHistoryResult();
     const pointMap = new Map();
     const eventMap = new Map();
-    let cloudPointCount = 0;
+    const cloudPointTimes = new Set();
     let localPointCount = 0;
+    const detail = Object.values(state.trendHistoryCache)
+      .filter(entry => entry.seedId === seedId && entry !== targeted && !entry.aggregate);
 
     [
       { result: local, source: 'local' },
-      { result: cloud, source: 'cloud' }
+      { result: cloud, source: 'cloud' },
+      ...detail.map(entry => ({ result: entry.result, source: 'cloud' }))
     ].forEach(({ result, source }) => {
       const seriesItem = (Array.isArray(result.series) ? result.series : []).find((item) => item.seedId === seedId);
       const points = seriesItem && Array.isArray(seriesItem.points) ? seriesItem.points : [];
-      if (source === 'cloud') cloudPointCount = points.length;
-      else localPointCount = points.length;
+      if (source === 'local') localPointCount = points.length;
       points.forEach((point) => {
         const capturedAt = Number(point.capturedAt);
         const price = Number(point.price);
         if (!Number.isFinite(capturedAt) || !Number.isFinite(price)) return;
+        if (source === 'cloud') cloudPointTimes.add(capturedAt);
         pointMap.set(capturedAt, Object.assign({}, point, { capturedAt, price, source }));
       });
 
@@ -3731,14 +3880,43 @@
     const points = Array.from(pointMap.values()).sort((a, b) => a.capturedAt - b.capturedAt);
     const events = Array.from(eventMap.values()).sort((a, b) => Number(b.capturedAt) - Number(a.capturedAt));
     const sources = [];
-    if (cloudPointCount) sources.push(`云端 ${cloudPointCount} 点`);
+    if (cloudPointTimes.size) sources.push(`云端 ${cloudPointTimes.size} 点`);
     if (localPointCount) sources.push(`本地 ${localPointCount} 点`);
     return {
       group: { seedId, events },
       result: { threshold: HISTORY_ANOMALY_THRESHOLD, series: [{ seedId, points }] },
       points,
-      sourceLabel: sources.join(' · ') || '暂无历史数据'
+      sourceLabel: sources.join(' · ') || '暂无历史数据',
+      cachedAt: targeted?.cachedAt || 0
     };
+  }
+
+  function scheduleTrendDetails() {
+    window.clearTimeout(trendDetailTimer);
+    const seedId = state.trendModalSeedId;
+    const summary = widestCachedTrendHistoryForSeed(seedId);
+    const span = Number(state.trendModalVisibleWindowMs);
+    if (!summary?.aggregate || !Number.isFinite(span) || span <= 0 || span > SERIES_DETAIL_MS || state.trendHistoryLoading) return;
+    const series = summary.result.series[0]?.points || [];
+    if (!series.length) return;
+    const latest = series.at(-1).capturedAt;
+    const end = Math.min(latest, Number(state.trendModalVisibleEnd) || latest);
+    const start = Math.max(series[0].capturedAt, end - span);
+    const recent = cachedTrendHistoryForSeed(seedId, '7d');
+    if (recent && !recent.aggregate && recent.result.series[0]?.points[0]?.capturedAt <= start) return;
+    const blocks = [];
+    for (let block = Math.floor(start / SERIES_DETAIL_MS) * SERIES_DETAIL_MS; block <= end; block += SERIES_DETAIL_MS) {
+      const key = trendHistoryCacheKey(seedId, '7d', block);
+      if (!state.trendHistoryCache[key] && lastFailedTrendQuery?.cacheKey !== key) blocks.push(block);
+    }
+    if (!blocks.length) return;
+    trendDetailTimer = window.setTimeout(async () => {
+      for (const block of blocks) {
+        if (state.trendModalSeedId !== seedId) break;
+        if (!await loadCropTrendHistory(seedId, '7d', false, block)) break;
+      }
+      if (state.trendModalSeedId === seedId) render();
+    }, 240);
   }
 
   function renderCropTrendModal() {
@@ -3748,13 +3926,20 @@
     const trend = cropTrendData(seedId);
     const currentPrice = Number((state.prices.shop || {})[seedId]);
     const hasTrend = trend.points.length >= 2;
+    const verificationPrompt = hasTrend
+      ? '验证后加载更多历史'
+      : '完成验证后加载这段历史。';
+    const loadingLabel = hasTrend ? '正在刷新历史数据…' : '正在读取历史曲线…';
+    const progressLabel = historyVerification?.scope === 'trend:' + seedId ? '等待验证' : loadingLabel;
+    const statusMarkup = `
+      ${verificationSlot('trend', verificationPrompt)}
+      <div class="crop-trend-progress" data-trend-history-progress="${loadingLabel}"
+        role="status" ${state.trendHistoryLoading ? '' : 'hidden'}>${progressLabel}</div>`;
     let content = '';
     if (state.trendHistoryLoading && !hasTrend) {
-      content = '<div class="crop-trend-loading">正在读取历史曲线...</div>';
-    } else if (state.trendHistoryError && !hasTrend) {
-      content = `<div class="history-error">曲线读取失败：${escapeHtml(state.trendHistoryError)}</div>`;
-    } else {
-      content = renderHistoryLineChart(trend.group, trend.result, activeTrendChartOptions());
+      content = `<div class="crop-trend-loading">${statusMarkup}</div>`;
+    } else if (!state.trendHistoryError || hasTrend) {
+      content = renderHistoryLineChart(trend.group, trend.result, activeTrendChartOptions(), statusMarkup);
     }
     return `
       <div class="crop-trend-backdrop" data-trend-backdrop>
@@ -3770,8 +3955,14 @@
             <button class="crop-trend-close" type="button" data-trend-close aria-label="关闭价格曲线" title="关闭">×</button>
           </header>
           <div class="crop-trend-modal-body">
-            ${content}
-            ${state.trendHistoryLoading && hasTrend ? '<div class="crop-trend-refreshing">正在刷新历史数据...</div>' : ''}
+            <div class="crop-trend-content">
+              ${state.trendHistoryError ? `<div class="history-error" role="status">
+                <span>${escapeHtml(state.trendHistoryError)}</span>
+                <button type="button" class="btn" data-action="retry-trend-history">重试</button>
+              </div>` : ''}
+              ${trend.cachedAt ? `<div class="history-cache-note">云端曲线缓存 · ${escapeHtml(formatTime(trend.cachedAt))}</div>` : ''}
+              ${content}
+            </div>
           </div>
         </section>
       </div>
@@ -3779,6 +3970,7 @@
   }
 
   function clearCropTrendModalState() {
+    window.clearTimeout(trendDetailTimer);
     resetTrendChartWheel();
     resetTrendChartAxisTransition();
     pendingTrendWheelRequest = null;
@@ -3806,6 +3998,7 @@
     state.trendModalVisibleWindowMs = defaultTrendVisibleWindowMs();
     state.trendModalCenterAt = null;
     state.trendHistoryError = '';
+    lastFailedTrendQuery = null;
     const historyPromise = loadCropTrendHistory(seedId, initialTrendHistoryWindow(), false);
     render();
     historyPromise.finally(() => {
@@ -4099,6 +4292,7 @@
               <button class="icon-button" type="button" data-action="admin-cancel-login" aria-label="关闭">×</button>
             </div>
             <label class="admin-field">管理员密码<input id="adminPassword" type="password" autocomplete="off" required /></label>
+            ${verificationSlot('admin')}
             ${admin.error ? `<div class="admin-error" role="alert">${escapeHtml(admin.error)}</div>` : ''}
             <div class="settings-actions admin-dialog-actions">
               <button class="btn" type="button" data-action="admin-cancel-login">取消</button>
@@ -4498,12 +4692,6 @@
       const password = document.getElementById('adminPassword');
       void loginAdmin(password ? password.value : '');
     });
-    const adminCancelLogin = document.querySelector('[data-action="admin-cancel-login"]');
-    if (adminCancelLogin) adminCancelLogin.addEventListener('click', () => {
-      state.admin.loginOpen = false;
-      state.admin.error = '';
-      render();
-    });
   }
 
   async function handleAction(event) {
@@ -4521,8 +4709,17 @@
       return;
     }
     if (action === 'load-more-history') {
-      state.historyVisibleCount += HISTORY_PAGE_SIZE;
-      render();
+      await loadNextHistoryPage();
+      return;
+    }
+    if (action === 'retry-trend-history') {
+      const request = lastFailedTrendQuery;
+      if (request && request.seedId === state.trendModalSeedId) {
+        const pending = loadCropTrendHistory(request.seedId, request.window, true, request.block);
+        render();
+        await pending;
+        if (state.trendModalSeedId === request.seedId) render();
+      }
       return;
     }
     if (action === 'theme') {
@@ -4535,6 +4732,13 @@
     if (action === 'admin-open-login') {
       state.admin.loginOpen = true;
       state.admin.error = '';
+      render();
+      return;
+    }
+    if (action === 'admin-cancel-login') {
+      state.admin.loginOpen = false;
+      state.admin.error = '';
+      state.admin.busy = false;
       render();
       return;
     }

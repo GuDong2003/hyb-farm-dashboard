@@ -56,26 +56,43 @@ async function withMemoryCache(cache, callback) {
   }
 }
 
-test('default-price and history GETs reuse edge responses until an explicit refresh', async () => {
+test('refresh reads the latest published price while public price and history cache keys stay canonical', async () => {
   const cache = createMemoryCache();
   await withMemoryCache(cache, async () => {
     let defaultReads = 0;
+    let publishedPrice = 10;
+    let kvReads = 0;
     const defaultEnv = {
+      LATEST_KV: {
+        async get(key) {
+          assert.equal(key, 'latest-snapshot-v1');
+          kvReads += 1;
+          return {
+            capturedAt: Date.now(), historySnapshotCount: 1,
+            prices: { shop: { carrot: publishedPrice } }
+          };
+        }
+      },
       PRICE_DB: {
         prepare() {
           defaultReads += 1;
-          return { first: async () => null };
+          throw new Error('a published price can be refreshed without D1');
         }
       }
     };
     const defaultUrl = 'https://cache.test/api/default-prices';
-    await worker.fetch(new Request(defaultUrl), defaultEnv);
-    await worker.fetch(new Request(defaultUrl), defaultEnv);
-    assert.equal(defaultReads, 1, 'cached default response avoids a second D1 read');
+    const first = await worker.fetch(new Request(defaultUrl), defaultEnv);
+    assert.equal((await first.json()).snapshot.prices.shop.carrot, 10);
+    publishedPrice = 12;
+    const cached = await worker.fetch(new Request(defaultUrl + '?unused=1'), defaultEnv);
+    assert.equal((await cached.json()).snapshot.prices.shop.carrot, 10);
+    assert.equal(kvReads, 1);
     assert.match(cache.entries.get(defaultUrl).headers.get('cache-control'), /s-maxage=600/);
 
-    await worker.fetch(new Request(defaultUrl, { headers: { 'cache-control': 'no-cache' } }), defaultEnv);
-    assert.equal(defaultReads, 2, 'explicit refresh bypasses the edge response');
+    const refreshed = await worker.fetch(new Request(defaultUrl, { headers: { 'cache-control': 'no-cache' } }), defaultEnv);
+    assert.equal((await refreshed.json()).snapshot.prices.shop.carrot, 12);
+    assert.equal(kvReads, 2);
+    assert.equal(defaultReads, 0);
 
     let historyReads = 0;
     const historyEnv = {
@@ -86,10 +103,12 @@ test('default-price and history GETs reuse edge responses until an explicit refr
         }
       }
     };
-    const historyUrl = 'https://cache.test/api/price-history?threshold=20';
+    const historyUrl = 'https://cache.test/api/price-history';
     await worker.fetch(new Request(historyUrl), historyEnv);
-    await worker.fetch(new Request(historyUrl), historyEnv);
+    await worker.fetch(new Request(historyUrl + '?threshold=20&unused=1', {
+      headers: { 'cache-control': 'no-cache' }
+    }), historyEnv);
     assert.equal(historyReads, 1, 'cached history response avoids a second D1 read');
-    assert.match(cache.entries.get(historyUrl).headers.get('cache-control'), /s-maxage=3600/);
+    assert.equal(cache.entries.get(historyUrl + '?_hyb_history=v2').headers.get('cache-control'), 'public, max-age=600');
   });
 });

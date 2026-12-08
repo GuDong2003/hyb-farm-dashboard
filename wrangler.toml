@@ -33,6 +33,25 @@ class_name = "AdminAuth"
 name = "CROP_SYNC_GATE"
 class_name = "CropSyncGate"
 
+[[durable_objects.bindings]]
+name = "HISTORY_ACCESS"
+class_name = "HistoryAccessGuard"
+
+[[ratelimits]]
+name = "HISTORY_SESSION_LIMIT"
+namespace_id = "7032801"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "HISTORY_NETWORK_LIMIT"
+namespace_id = "7032802"
+simple = { limit = 180, period = 60 }
+
+[[ratelimits]]
+name = "TURNSTILE_VERIFY_LIMIT"
+namespace_id = "7032803"
+simple = { limit = 12, period = 60 }
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["VisitorCounter"]
@@ -48,3 +67,7 @@ new_sqlite_classes = ["AdminAuth"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["CropSyncGate"]
+
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["HistoryAccessGuard"]

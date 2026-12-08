@@ -1,1 +1,1 @@
-export { default, AdminAuth, CropSyncGate, PriceSyncGate, VisitorCounter } from './index.js';
+export { default, AdminAuth, CropSyncGate, HistoryAccessGuard, PriceSyncGate, VisitorCounter } from './index.js';
